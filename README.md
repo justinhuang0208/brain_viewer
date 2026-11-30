@@ -74,6 +74,28 @@ python app.py
 
 ---
 
+### Install the local MCP server
+
+The stdio server lets an agent search local datasets and operators, inspect templates, preview strategy formulas, and list saved backtests. These tools work without a WorldQuant BRAIN login.
+
+From the repository root, activate the Python environment from Quick Start and install the MCP SDK:
+
+```bash
+source .venv/bin/activate
+python -m pip install "mcp==1.30.0"
+```
+
+For Codex CLI, register the server from the same directory:
+
+```bash
+codex mcp add brain-viewer -- "$(command -v python)" "$PWD/brain_mcp.py"
+codex mcp get brain-viewer
+```
+
+Start a new Codex session and ask it to use `operators_show` to look up `ts_rank`. The result should include its operator definition. For another stdio-compatible client, set the command to the absolute path of the virtual environment’s Python executable and pass the absolute path to `brain_mcp.py` as its sole argument. The client starts the server automatically.
+
+---
+
 ### Modules and Operations
 
 - **Datasets**
