@@ -97,6 +97,18 @@ class AlphaRegistry:
         with self._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS queued_jobs (job_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS active_snapshots (
+                    snapshot_id TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, ids_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS platform_correlations (
+                    id INTEGER PRIMARY KEY, alpha_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    value REAL, status TEXT NOT NULL, queried_at TEXT NOT NULL,
+                    snapshot_id TEXT, next_eligible_at TEXT, error_code TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_platform_correlation
+                    ON platform_correlations(alpha_id, kind, id);
+
                 CREATE TABLE IF NOT EXISTS alphas (
                     alpha_hash TEXT PRIMARY KEY,
                     alpha_id TEXT UNIQUE,
@@ -376,6 +388,61 @@ class AlphaRegistry:
             ),
         )
 
+    def save_active(self, ids):
+        ids = sorted(set(ids))
+        snapshot_id = hashlib.sha256(_json_dumps(ids).encode()).hexdigest()
+        with self._connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO active_snapshots VALUES (?, ?, ?)",
+                         (snapshot_id, utc_now(), _json_dumps(ids)))
+        return self.active_snapshot()
+
+    def active_snapshot(self):
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM active_snapshots ORDER BY rowid DESC LIMIT 1").fetchone()
+        if not row:
+            return None
+        return dict(snapshot_id=row["snapshot_id"], fetched_at=row["fetched_at"],
+                    items=[dict(alpha_id=i, status="ACTIVE", fetched_at=row["fetched_at"])
+                           for i in json.loads(row["ids_json"])])
+
+    def record_platform_correlation(self, alpha_id, kind, status, value=None, *,
+                                    retry_after=None, error_code=None):
+        if not alpha_id or kind not in ("self", "prod") or status not in (
+                "complete", "computing", "rate_limited", "failed", "unknown"):
+            raise ValueError("Invalid platform correlation record")
+        if status == "complete":
+            if value is None or not -1 <= value <= 1:
+                raise ValueError("Completed correlation requires a number in [-1, 1]")
+        elif value is not None:
+            raise ValueError("Only completed results can have a value")
+        snapshot = self.active_snapshot() or {}
+        now = datetime.datetime.now(datetime.timezone.utc)
+        eligible = now + datetime.timedelta(seconds=retry_after) if retry_after else None
+        with self._connect() as conn:
+            conn.execute("""INSERT INTO platform_correlations
+                (alpha_id, kind, value, status, queried_at, snapshot_id, next_eligible_at, error_code)
+                VALUES (?,?,?,?,?,?,?,?)""", (alpha_id, kind, value, status, now.isoformat(),
+                snapshot.get("snapshot_id"), eligible.isoformat() if eligible else None, error_code))
+        return self.platform_history(alpha_id, kind)[0]
+
+    def platform_history(self, alpha_id, kind):
+        with self._connect() as conn:
+            return [dict(row, source="manual") for row in conn.execute(
+                "SELECT * FROM platform_correlations WHERE alpha_id=? AND kind=? ORDER BY id DESC",
+                (alpha_id, kind))]
+
+    def pending_correlations(self, ids, kind):
+        current = (self.active_snapshot() or {}).get("snapshot_id")
+        pending = []
+        for alpha_id in dict.fromkeys(ids):
+            history = self.platform_history(alpha_id, kind)
+            last = history[0] if history else dict(alpha_id=alpha_id, kind=kind, status="unqueried")
+            stale = kind == "self" and last.get("snapshot_id") != current
+            if last["status"] != "complete" or stale:
+                eligible = last.get("next_eligible_at")
+                pending.append(dict(last, snapshot_changed=stale, eligible=not eligible or eligible <= utc_now()))
+        return pending
+
     def register_alpha(
         self,
         code: str,
@@ -507,6 +574,9 @@ class AlphaRegistry:
     def record_queued_many(self, items: List[Dict[str, Any]], *, job_id: str) -> int:
         recorded = 0
         with self._connect() as conn:
+            # A crash after this transaction but before publishing the job can replay it.
+            if not conn.execute("INSERT OR IGNORE INTO queued_jobs VALUES (?)", (job_id,)).rowcount:
+                return 0
             for item in items:
                 code = str(item.get("code", "")).strip()
                 if not code:
@@ -542,18 +612,24 @@ class AlphaRegistry:
         alpha_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         alpha_id = alpha_id or alpha_id_from_link(result_link)
-        alpha = self.register_alpha(
-            code,
-            source=(params or {}).get("source", source),
-            template_id=(params or {}).get("template_id"),
-            status="candidate",
-            alpha_id=alpha_id,
-            event_type="created",
-        )
-        simulation_id = uuid.uuid4().hex
+        item_id = (params or {}).get("uuid")
+        simulation_id = (uuid.uuid5(uuid.NAMESPACE_URL, f"brain/{job_id}/{item_id}/{status}").hex
+                         if job_id and item_id else uuid.uuid4().hex)
         now = utc_now()
         alpha_status = "simulated" if status == "done" else "failed"
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT alpha_hash, alpha_id FROM simulations WHERE simulation_id=?",
+                                    (simulation_id,)).fetchone()
+            if existing:
+                if existing["alpha_hash"] != alpha_hash_for_code(code) or existing["alpha_id"] != alpha_id:
+                    raise ValueError("Conflicting simulation identity")
+                return self.get_alpha(existing["alpha_hash"]) or {}
+            alpha = self._register_alpha_conn(
+                conn, code, source=(params or {}).get("source", source),
+                template_id=(params or {}).get("template_id"), status="candidate",
+                alpha_id=alpha_id, event_type="created",
+            )
             conn.execute(
                 """
                 INSERT INTO simulations (
@@ -634,6 +710,21 @@ class AlphaRegistry:
                 },
             )
         return self.get_alpha(alpha["alpha_hash"]) or {}
+
+    def completed_simulations(self, job_id: str) -> Dict[str, dict]:
+        """Read committed item results without relying on the alpha's latest run."""
+        results = {}
+        with self._connect() as conn:
+            for record in conn.execute(
+                "SELECT params_json, metrics_json, result_link, alpha_id FROM simulations "
+                "WHERE job_id=? AND status='done' ORDER BY created_at", (job_id,)
+            ):
+                params = json.loads(record["params_json"] or "{}")
+                uid = params.get("uuid")
+                if uid:
+                    results.setdefault(uid, dict(params=params, metrics=json.loads(record["metrics_json"]),
+                                                 link=record["result_link"], alpha_id=record["alpha_id"]))
+        return results
 
     def record_simulation_row(
         self,

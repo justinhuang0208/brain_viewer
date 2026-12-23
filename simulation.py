@@ -120,6 +120,9 @@ from urllib.parse import urljoin
 import cli_services as svc
 from brain_worker import ensure_background_worker_running
 from wq_session import (
+    BrainSession,
+    alpha_url,
+    simulation_url,
     authenticate_with_brain,
     build_session_from_credentials,
     clear_login_state,
@@ -801,11 +804,18 @@ class SimulationWidget(QWidget):
         self._job_poll_timer.stop()
         self._apply_job_updates(job)
         status = job.get("status")
+        job_id = job.get("id") or self.current_job_id
         self.current_job_id = None
 
-        if status == "failed":
+        if status not in ("done", "stopped"):
             message = job.get("error") or job.get("progress_message") or "Simulation failed"
+            if status == "login_expired":
+                self.active_wq_session = None
+                message = ("模擬未完成，請按 Check Login 重新登入，再用原 job ID 續跑。\n"
+                           f"python brain_cli.py simulate run --job-id {job_id}")
             self.handle_simulation_error("", message)
+            if status == "login_expired":
+                self.progress_label.setText(message)
             if self.auto_loop_active:
                 self.simulation_completed_with_results.emit([])
             return
@@ -891,7 +901,8 @@ class SimulationWidget(QWidget):
             self.progress_label.setText("Background worker not running")
             return
 
-        job_id = svc.simulate_enqueue(params, credentials_path=self.credentials_path)
+        # Table row UUIDs are reused across intentional runs.
+        job_id = svc.simulate_enqueue(params, credentials_path=self.credentials_path, request_id=uuid.uuid4().hex)
 
         # 更新狀態和 UI
         self.is_simulating = True
@@ -1199,7 +1210,7 @@ class SimulationWorker(QObject):
             self.error_occurred.emit("", f'模擬過程中發生錯誤: {type(e).__name__}: {e}')
 
 # 將 WQSession 移到類別外部，使其成為獨立的類別
-class WQSession(requests.Session):
+class WQSession(BrainSession):
     def __init__(self, json_fn='credentials.json', worker_ref=None, existing_session=None):
         if existing_session is not None:
             # 直接複製 existing_session 的屬性
@@ -1237,16 +1248,8 @@ class WQSession(requests.Session):
             self.first_run = True
             self.csv_file = f"data/{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
             self.log_file = self.csv_file.replace('.csv','.log')
-            self.login()
-            old_get, old_post = self.get, self.post
-            def new_get(*args, **kwargs):
-                try:    return old_get(*args, **kwargs)
-                except: return new_get(*args, **kwargs)
-            def new_post(*args, **kwargs):
-                try:    return old_post(*args, **kwargs)
-                except: return new_post(*args, **kwargs)
-            self.get, self.post = new_get, new_post
             self.login_expired = False
+            self.login()
             self.rows_processed = []
             self.latest_csv_file = None
             self._csv_lock = Lock() # Lock for thread-safe CSV writing
@@ -1404,16 +1407,18 @@ class WQSession(requests.Session):
                                 "neutralization":neutralization,
                                 "visualization":False
                             }
-                        })
+                        }, timeout=30, allow_redirects=False)
                         self._record_simulation_quota(r)
                     r.raise_for_status() # Check for HTTP errors (including 429 initially)
+                    if not 200 <= r.status_code < 300:
+                        raise requests.exceptions.InvalidURL("Blocked simulation redirect")
                     location = r.headers.get('Location')
                     if not location:
                         error_msg = "Simulation response missing Location header."
                         if self.worker_ref:
                             self.worker_ref.error_occurred.emit(row_uuid, error_msg)
                         return {'uuid': row_uuid, 'error': error_msg, 'alpha': alpha}
-                    nxt = urljoin(r.url, location)
+                    nxt = simulation_url(urljoin(r.url, location))
                     break # Success, exit retry loop
                 except requests.exceptions.HTTPError as http_err:
                     if http_err.response.status_code == 429:
@@ -1474,7 +1479,7 @@ class WQSession(requests.Session):
                         return {'error': '模擬被手動停止', 'alpha': alpha}
 
                     try:
-                        r = self.get(nxt)
+                        r = self._get_result(simulation_url(nxt))
                         r.raise_for_status() # Check for HTTP errors (including 429)
                         r_json = r.json()
                         retry_delay = svc._retry_after_seconds(r.headers, 10)
@@ -1566,11 +1571,7 @@ class WQSession(requests.Session):
                 logging.info(f'{thread} -- Issue when sending simulation request: {ok[1]}')
                 if self.worker_ref:
                     self.worker_ref.error_occurred.emit(row_uuid, error_msg)
-                row = [
-                    0, delay, region,
-                    neutralization, decay, truncation,
-                    0, 0, 0, 'FAIL', 0, -1, universe, nxt, alpha
-                ]
+                return {'uuid': row_uuid, 'error': error_msg, 'alpha': alpha}
             else:
                 max_retries = 3
                 retry_delay = 15 # seconds
@@ -1582,9 +1583,10 @@ class WQSession(requests.Session):
                         return {'error': '模擬被手動停止', 'alpha': alpha}
 
                     try:
-                        r = self.get(f'https://api.worldquantbrain.com/alphas/{alpha_link}')
+                        r = self._get_result(alpha_url(alpha_link))
                         r.raise_for_status() # Check for HTTP errors (including 429)
                         r_json = r.json()
+                        svc._check_details(r_json, alpha_link, simulation)
                         alpha_details_fetched = True
                         break # Success, exit retry loop
                     except requests.exceptions.ConnectionError as conn_err:
@@ -1662,14 +1664,10 @@ class WQSession(requests.Session):
                         self.worker_ref.single_simulation_progress.emit(row_uuid, 100)
                 else: # Handle failure to fetch alpha details after retries
                     # error_msg is set in the except blocks above
-                    row = [0, delay, region, neutralization, decay, truncation, 0, 0, 0, 'FAIL', 0, -1, universe, f'alpha/{alpha_link}', alpha]
                     if self.worker_ref:
                         self.worker_ref.error_occurred.emit(row_uuid, error_msg) # Emit error signal
+                    return {'uuid': row_uuid, 'error': error_msg, 'alpha': alpha}
 
-            # Return the processed row data (or error if applicable)
-            # Ensure 'row' key exists even on error for consistent handling later
-            if 'row' not in locals():
-                 row = [0, delay, region, neutralization, decay, truncation, 0, 0, 0, 'FAIL', 0, -1, universe, 'N/A', alpha] # Default error row
             return {'uuid': row_uuid, 'row': row, 'simulation': simulation}
 
         except Exception as e:

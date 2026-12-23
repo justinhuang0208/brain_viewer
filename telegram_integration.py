@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import requests
+from job_files import atomic_text
 from dotenv import load_dotenv, set_key
 
 from wq_session import (
@@ -27,6 +29,8 @@ STATE_DIR = os.path.join(SCRIPT_DIR, ".brain_cli", "telegram")
 OFFSET_FILE = os.path.join(STATE_DIR, "offset.txt")
 NOTIFICATION_STATE_FILE = os.path.join(STATE_DIR, "notification_state.json")
 DEFAULT_POLL_TIMEOUT = 60
+UPDATE_ATTEMPTS = 3
+POLL_FAILURE_LIMIT = 3
 DEFAULT_NOTIFICATION_COOLDOWN = 600
 PERSONA_CALLBACK_DATA = "persona_complete"
 TELEGRAM_COMMANDS = (
@@ -703,7 +707,7 @@ class TelegramBotRunner:
 
     def _save_offset(self, offset: int):
         _ensure_state_dir()
-        with open(OFFSET_FILE, "w", encoding="utf-8") as fh:
+        with atomic_text(OFFSET_FILE) as fh:
             fh.write(str(offset))
 
     def _get_updates(self, offset: Optional[int]) -> list:
@@ -770,7 +774,9 @@ class TelegramBotRunner:
             if not response.ok:
                 send_telegram_message(f"Persona 驗證提交失敗：HTTP {response.status_code}")
                 return
-            save_login_cookies(session)
+            if not save_login_cookies(session):
+                send_telegram_message("無法保存 Session，請重新執行 /refresh。")
+                return
             self.pending_persona_session = None
             self.pending_persona_url = None
             send_telegram_message("Persona 驗證完成，Session 已刷新成功。")
@@ -810,43 +816,87 @@ class TelegramBotRunner:
             logging.warning("Ignored Telegram callback from unauthorized chat_id=%s", _mask_chat_id(chat_id))
             return
 
-        callback_id = callback.get("id")
-        if callback_id:
-            self._answer_callback(callback_id, "收到，正在確認驗證狀態…")
-
         if callback.get("data") == PERSONA_CALLBACK_DATA:
             logging.info("Handling Telegram Persona completion callback.")
             self._handle_persona_complete()
 
-    def run(self, once: bool = False):
+        if callback.get("id"):
+            try:
+                self._answer_callback(callback["id"], "已收到")
+            except Exception as exc:
+                # An expired callback must not replay Persona completion.
+                logging.warning("Telegram callback acknowledgement failed (%s)", type(exc).__name__)
+
+    def _dispatch_update(self, uid, update):
+        # Keep a bounded retry budget even across poller restarts. Never persist
+        # message contents or exception strings (which may include the bot token).
+        retry = Path(STATE_DIR, "retry", f"{uid}.json")
+        quarantine = Path(STATE_DIR, "quarantine", f"{uid}.json")
+        if quarantine.is_file():
+            return
+        try:
+            if "message" in update:
+                self._handle_message(update["message"])
+            elif "callback_query" in update:
+                self._handle_callback(update["callback_query"])
+        except Exception as exc:
+            previous = _read_json_file(retry, {})
+            attempts = previous.get("attempts", 0) + 1
+            now = _dt.datetime.now().isoformat()
+            record = dict(update_id=uid, attempts=attempts, error=type(exc).__name__,
+                          first_failed_at=previous.get("first_failed_at", now), last_failed_at=now)
+            exhausted = attempts >= UPDATE_ATTEMPTS
+            with atomic_text(quarantine if exhausted else retry) as fh:
+                json.dump(record, fh)
+            if not exhausted:
+                raise
+            logging.error("Quarantined Telegram update %s after %s failures (%s)",
+                          uid, attempts, record["error"])
+        retry.unlink(missing_ok=True)
+
+    def run(self, once: bool = False, *, health=None, stop=None):
         offset = self._load_offset()
-        logging.info("Telegram polling loop started: offset=%s poll_timeout=%ss", offset, self.poll_timeout)
-        while True:
+        handled = set()
+        consecutive_failures = 0
+        while stop is None or not stop.is_set():
+            failure = None
             try:
                 updates = self._get_updates(offset)
-            except TelegramConflictError as exc:
-                logging.warning("%s", exc)
-                if once:
-                    raise
-                time.sleep(5)
-                continue
-            except Exception:
-                logging.exception("Telegram polling failed.")
-                if once:
-                    raise
-                time.sleep(5)
-                continue
-            if updates:
-                logging.info("Telegram received %s update(s).", len(updates))
-            else:
-                logging.info("Telegram polling active; no updates.")
-            for update in updates:
-                offset = update["update_id"] + 1
-                self._save_offset(offset)
-                if "message" in update:
-                    self._handle_message(update["message"])
-                elif "callback_query" in update:
-                    self._handle_callback(update["callback_query"])
+                if health:
+                    health(last_successful_poll_at=_dt.datetime.now().isoformat())
+                for update in updates:
+                    try:
+                        uid = update["update_id"]
+                        if type(uid) is not int:
+                            raise ValueError("Invalid Telegram update ID")
+                        if offset is not None and uid < offset:
+                            continue
+                        if uid not in handled:
+                            self._dispatch_update(uid, update)
+                            handled.add(uid)
+                        # Never acknowledge across an earlier failure in this batch.
+                        if failure is None:
+                            self._save_offset(uid + 1)
+                            offset = uid + 1
+                            handled.discard(uid)
+                    except Exception as exc:
+                        logging.error("Telegram update failed (%s)", type(exc).__name__)
+                        failure = exc
+            except Exception as exc:
+                logging.error("Telegram poll failed (%s)", type(exc).__name__)
+                failure = exc
+            consecutive_failures = consecutive_failures + 1 if failure else 0
+            if health and consecutive_failures >= POLL_FAILURE_LIMIT:
+                # The monitor counts this failure and owns the restart/backoff loop.
+                raise failure
+            if health:
+                health(last_error=type(failure).__name__ if failure else None)
             if once:
+                if failure:
+                    raise failure
                 return
-            time.sleep(1)
+            delay = 5 if failure else 1
+            if stop is None:
+                time.sleep(delay)
+            else:
+                stop.wait(delay)

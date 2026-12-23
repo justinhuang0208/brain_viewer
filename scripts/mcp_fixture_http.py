@@ -34,6 +34,9 @@ def fixture_send(session, request, **kwargs):
         payload = {"detail": "Use the saved fixture session"}
     elif path == "/simulations" and request.method == "OPTIONS":
         payload = {"actions": {"POST": {"settings": {"children": {}}}}}
+    elif path == "/users/self/alphas" and request.method == "GET":
+        payload = {"count": 2, "results": [{"id": name, "status": "ACTIVE"}
+                                            for name in ("Example1", "Example2")]}
     elif path == "/operators":
         payload = [{"name": "rank", "category": "Cross Sectional", "definition": "rank(x)"}]
     elif path == "/data-fields":
@@ -46,7 +49,7 @@ def fixture_send(session, request, **kwargs):
         payload = {"status": "COMPLETE", "alpha": "Example1"}
     elif path.endswith("/recordsets/pnl"):
         payload = {"schema": {"properties": [{"name": "date"}, {"name": "pnl"}]},
-                   "records": [["2026-01-01", 1], ["2026-01-02", 3], ["2026-01-03", 5]]}
+                   "records": [["2026-01-01", 1], ["2026-01-02", 3], ["2026-01-03", 6]]}
     elif path == "/alphas/Example1":
         payload = {"id": "Example1", "is": {"sharpe": 1.8, "fitness": 1.2, "turnover": 0.1, "checks": []}}
     else:

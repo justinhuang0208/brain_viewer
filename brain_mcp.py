@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 import brain_mcp_runs as runs
 from cli_services import _parse_placeholders, simulation_job_summary
+from alpha_registry import get_registry
 
 ROOT = runs.ROOT
 FILES = Path(os.environ.get("BRAIN_MCP_WORKSPACE", ROOT / ".brain_cli" / "mcp_files")).resolve()
@@ -168,6 +169,8 @@ def auth_login(action: Literal["start", "complete", "renew"] = "start",
         if response.ok and wq.save_login_cookies(session):
             return auth_status()["data"]
         return {"status": "persona_pending", "http_status": response.status_code,
+                "next_action": "renew" if response.status_code == 410 else "complete",
+                "expired_action": "renew",
                 "message": "Complete the link and retry. If it expired, use action=renew."}
     if action == "renew" or session is None or not url:
         previous = url
@@ -222,7 +225,9 @@ def datasets_list(region: str | None = None, delay: int | None = None, universe:
 @server.tool(annotations=READ)
 def datasets_scopes() -> dict[str, object]:
     """Discover cached SQLite region, delay and universe coverage before selecting a dataset."""
-    return run_cli("datasets", "scopes")
+    result = run_cli("datasets", "scopes")
+    result["cache_backend"] = result["data"][0]["cache_backend"] if result["data"] else "missing"
+    return result
 
 
 @server.tool(annotations=READ)
@@ -231,7 +236,12 @@ def datasets_search(query: str, dataset_id: Identifier | None = None, region: st
                     limit: Size = 20, offset: Offset = 0) -> dict[str, object]:
     """Search cached field names and descriptions. Pass next_offset with the same filters for more matches."""
     args = flags(dataset_id=dataset_id, region=region, delay=delay, universe=universe)
-    return page(run_cli("datasets", "search", query_text(query), *args), limit, offset)
+    result = page(run_cli("datasets", "search", query_text(query), *args), limit, offset)
+    if not result["total"]:
+        scopes = datasets_scopes()
+        result.update(cache_backend=scopes["cache_backend"], available_scopes=scopes["data"],
+                      requested_scope=dict(region=region, delay=delay, universe=universe))
+    return result
 
 
 @server.tool(annotations=READ)
@@ -245,15 +255,16 @@ def datasets_show(dataset_id: Identifier, limit: Size = 50, region: str | None =
 
 @server.tool(annotations=LIVE_WRITE)
 def datasets_refresh(region: str = "USA", delay: int = 1, universes: list[str] | None = None,
-                     dataset_id: Identifier | None = None, max_datasets: Positive | None = None) -> dict[str, object]:
+                     dataset_id: Identifier | None = None, max_datasets: Positive | None = None,
+                     incremental: bool = False) -> dict[str, object]:
     """Refresh the local field cache from BRAIN. Use one dataset_id and universe for a small update.
-    Omitting both refreshes the scope. Returns operation_id.
+    incremental skips fully refreshed universes. Omit dataset_id and max_datasets for this mode. Returns operation_id.
     """
     if universes is not None and (not universes or any(not u.strip() or "," in u for u in universes)):
         raise ValueError("Specify at least one universe name, or omit universes.")
     return runs.start(["datasets", "refresh", *flags(region=region, delay=delay,
                        universes=",".join(universes) if universes else None,
-                       dataset_id=dataset_id, max_datasets=max_datasets)])
+                       dataset_id=dataset_id, max_datasets=max_datasets, incremental=incremental)])
 
 
 @server.tool(annotations=WRITE)
@@ -336,12 +347,14 @@ def simulations_validate(code: str | None = None, params: list[dict] | None = No
 def simulations_submit(mode: Literal["enqueue", "run"], job_id: Identifier | None = None,
                        code: str | None = None, params: list[dict] | None = None, params_file: str | None = None,
                        settings: SimulationSettings | None = None, meta_file: str | None = None,
-                       concept: str | None = None, branch: str | None = None) -> dict[str, object]:
+                       concept: str | None = None, branch: str | None = None,
+                       request_id: str | None = None) -> dict[str, object]:
     """Enqueue validated expressions for the worker, or run now. Both can use real BRAIN quota.
+    Supply a unique request_id and reuse it for retries. Use a fresh ID for intentional reruns.
     To run an existing pending job pass only mode=run and job_id. Follow the job with simulations_inspect.
     """
     if job_id:
-        if mode != "run" or any(x is not None for x in (params, code, params_file, settings, meta_file, concept, branch)):
+        if mode != "run" or any(x is not None for x in (params, code, params_file, settings, meta_file, concept, branch, request_id)):
             raise ValueError("For an existing job, supply only mode=run and job_id.")
         job = checked_job("simulate", job_id)
         if job["status"] != "pending":
@@ -349,11 +362,14 @@ def simulations_submit(mode: Literal["enqueue", "run"], job_id: Identifier | Non
     else:
         args = simulation_args(code, params, params_file, settings)
         meta = file_path(meta_file, [".json"]) if meta_file else None
-        result = run_cli("simulate", "enqueue", *args, *flags(concept=concept, branch=branch, meta_file=meta))
+        result = run_cli("simulate", "enqueue", *args,
+                         *flags(concept=concept, branch=branch, meta_file=meta, request_id=request_id))
         job_id = result["data"]["job_id"]
-        if mode == "enqueue":
+        if mode == "enqueue" or result["data"]["status"] != "pending":
             return result["data"]
         job = checked_job("simulate", job_id)
+        if job["status"] != "pending":
+            return {**result["data"], "status": job["status"]}
     if (job.get("params") or {}).get("executor", "worker") == "worker" and worker_status()["data"]["running"]:
         return {"job_id": job_id, "status": job["status"], "executor": "worker"}
     return {"job_id": job_id, **runs.start(["simulate", "run", *flags(job_id=job_id)])}
@@ -375,7 +391,7 @@ def simulations_list(status: str | None = None, limit: Size = 20, offset: Offset
 @server.tool(annotations=READ)
 def simulations_inspect(job_id: Identifier, view: Literal["status", "results", "details"] = "status",
                         limit: Size = 20, offset: Offset = 0) -> dict[str, object]:
-    """Inspect a simulation by job_id. status gives counts, results pages output rows, details returns the full job manifest."""
+    """Inspect a simulation by job_id. status gives counts, results pages metrics, UUID, input_index, label, meta and effective settings, details returns the full job manifest."""
     job = checked_job("simulate", job_id)
     if view != "results":
         return job if view == "details" else compact_job(job)
@@ -405,8 +421,15 @@ def simulations_manage(action: Literal["stop", "reconcile", "cleanup_stale"], jo
 def alphas_list(status: Literal["candidate", "simulated", "promoted", "rejected", "failed"] | None = None,
                 source: Literal["queued", "simulation", "ga", "template", "manual", "evolution", "backtest", "import", "unknown"] | None = None,
                 min_sharpe: float | None = None, min_fitness: float | None = None,
-                limit: Size = 20, offset: Offset = 0) -> dict[str, object]:
+                limit: Size = 20, offset: Offset = 0, platform_active: bool = False) -> dict[str, object]:
     """Shortlist registry entries using state, source and performance. Use alpha_hash or platform ID with alphas_inspect."""
+    if platform_active:
+        if any(v is not None for v in (status, source, min_sharpe, min_fitness)):
+            raise ValueError("Local registry filters cannot be combined with platform_active.")
+        snapshot = get_registry().active_snapshot()
+        if not snapshot:
+            raise ValueError("Use alphas_correlation action=sync_active first.")
+        return page({"data": snapshot.pop("items"), **snapshot}, limit, offset)
     result = run_cli("alpha", "list", *flags(status=status, source=source, min_sharpe=min_sharpe,
                                              min_fitness=min_fitness, limit=offset+limit+1))
     rows = result["data"]
@@ -443,12 +466,31 @@ def alphas_pnl(identifier: Identifier, format: Format = "json", output: str | No
 
 
 @server.tool(annotations=LIVE_WRITE)
-def alphas_correlation(identifier: Identifier, targets: list[Identifier] | None = None,
+def alphas_correlation(identifier: Identifier | None = None, targets: list[Identifier] | None = None,
                        targets_file: str | None = None, field: str = "pnl", min_overlap: Annotated[int, Field(ge=2)] = 2,
-                       refresh_pnl: bool = False) -> dict[str, object]:
+                       refresh_pnl: bool = False, transform: Literal["diff", "raw"] | None = None,
+                       target_scope: Literal["active"] | None = None,
+                       action: Literal["compute", "sync_active", "record", "history", "pending"] = "compute",
+                       kind: Literal["self", "prod"] = "self",
+                       result_status: Literal["complete", "computing", "rate_limited", "failed", "unknown"] = "complete",
+                       value: float | None = None, retry_after: Positive | None = None,
+                       error_code: str | None = None, limit: Size = 20, offset: Offset = 0) -> dict[str, object]:
     """Compare daily PnL with target IDs, reading cached series first. Missing series are fetched and saved.
+    action=sync_active updates the platform snapshot. target_scope=active uses the saved IDs.
+    record/history use one platform identifier, pending uses targets or active. These three actions
+    only access local manual records for kind=self or prod. No platform check is triggered.
+    pnl uses first differences over matching intervals by default. Use transform=raw for levels.
     Supply a target list or a workspace text/JSON file. Poll operations_status for correlations and overlapping dates.
     """
+    if action == "sync_active":
+        return runs.start(["alpha", "list", "--sync-active"])
+    if action != "pending" and not identifier:
+        raise ValueError("Supply an alpha identifier.")
+    if action == "record":
+        return {"data": get_registry().record_platform_correlation(
+            identifier, kind, result_status, value, retry_after=retry_after, error_code=error_code)}
+    if action == "history":
+        return page({"data": get_registry().platform_history(identifier, kind)}, limit, offset)
     ids = list(targets or [])
     if targets_file:
         path = Path(file_path(targets_file, [".txt", ".json"]))
@@ -461,10 +503,19 @@ def alphas_correlation(identifier: Identifier, targets: list[Identifier] | None 
         if not isinstance(loaded, list):
             raise ValueError("The target file must contain a JSON array or one ID per line.")
         ids.extend(loaded)
-    if not ids or any(not isinstance(i, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", i) for i in ids):
+    if (not ids and not target_scope) or any(not isinstance(i, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", i) for i in ids):
         raise ValueError("Supply target alpha IDs from alphas_list, one per entry.")
+    if ids and target_scope:
+        raise ValueError("Supply targets or target_scope separately.")
+    if action == "pending":
+        if target_scope:
+            snapshot = get_registry().active_snapshot()
+            if not snapshot:
+                raise ValueError("Sync active alphas first.")
+            ids = [i["alpha_id"] for i in snapshot["items"]]
+        return page({"data": get_registry().pending_correlations(ids, kind)}, limit, offset)
     return runs.start(["alpha", "correlation", identifier, *ids,
-                       *flags(field=field, min_overlap=min_overlap, refresh_pnl=refresh_pnl)])
+                       *flags(field=field, target_scope=target_scope, transform=transform, min_overlap=min_overlap, refresh_pnl=refresh_pnl)])
 
 
 @server.tool(annotations=READ)

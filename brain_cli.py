@@ -272,6 +272,7 @@ def cmd_datasets(args):
             ),
             dataset_id=getattr(args, "dataset_id", None),
             max_datasets=getattr(args, "max_datasets", None),
+            incremental=args.incremental,
             progress_cb=_progress,
         )
         _out(result, args.json)
@@ -668,6 +669,14 @@ def _print_simulation_options(data: dict):
         _print_setting_summary(name, setting)
 
 
+def _enqueue_submission(args, params, **options):
+    try:
+        return svc.simulate_enqueue(params, credentials_path=args.credentials,
+                                    request_id=args.request_id, **options)
+    except ValueError as exc:
+        _err(str(exc))
+
+
 def cmd_simulate(args):
     sub = args.simulate_cmd
 
@@ -683,12 +692,8 @@ def cmd_simulate(args):
             params_file=getattr(args, "params_file", None),
             meta_file=getattr(args, "meta_file", None),
         )
-        job_id = svc.simulate_enqueue(
-            params,
-            credentials_path=args.credentials,
-            experiment=experiment,
-        )
-        result = {"job_id": job_id, "queued": len(params), "status": "pending"}
+        job_id = _enqueue_submission(args, params, experiment=experiment, meta=meta)
+        result = {"job_id": job_id, "queued": len(params), "status": svc.simulate_status(job_id)["status"]}
         if experiment:
             result["experiment"] = experiment
         _out(result, args.json)
@@ -702,14 +707,17 @@ def cmd_simulate(args):
     elif sub == "run":
         # Support running immediately (no pre-enqueue required)
         if getattr(args, "job_id", None):
+            if args.request_id is not None:
+                _err("--request-id is for new submissions only.")
             job_id = args.job_id
         else:
             params = _load_params_from_arg(args)
-            job_id = svc.simulate_enqueue(
-                params,
-                credentials_path=args.credentials,
-            )
-            print(f"Created job: {job_id}", file=sys.stderr)
+            job_id = _enqueue_submission(args, params, experiment=svc.simulation_experiment_manifest(
+                params_file=getattr(args, "params_file", None)))
+            job = svc.simulate_status(job_id)
+            if job["status"] != "pending":
+                _out(job, args.json)
+                return
 
         print(f"Running simulation job {job_id}…", file=sys.stderr)
         result = svc.simulate_run(job_id, progress_cb=_progress)
@@ -809,6 +817,9 @@ def cmd_alpha(args):
     sub = args.alpha_cmd
 
     if sub == "list":
+        if args.sync_active:
+            _out(svc.sync_active(args.credentials), args.json)
+            return
         items = svc.alpha_list(
             status=getattr(args, "status", None),
             source=getattr(args, "source", None),
@@ -855,6 +866,8 @@ def cmd_alpha(args):
             args.identifier,
             targets,
             field=getattr(args, "field", "pnl"),
+            transform=args.transform,
+            target_scope=args.target_scope,
             min_overlap=getattr(args, "min_overlap", 2),
             refresh_pnl=getattr(args, "refresh_pnl", False),
             credentials_path=args.credentials,
@@ -1229,6 +1242,7 @@ def build_parser() -> argparse.ArgumentParser:
                               ))
     p_ds_refresh.add_argument("--dataset-id", default=None, dest="dataset_id",
                               help="Refresh only one dataset ID, useful for live smoke tests.")
+    p_ds_refresh.add_argument("--incremental", action="store_true")
     p_ds_refresh.add_argument("--max-datasets", type=int, default=None, dest="max_datasets",
                               help="Refresh only the first N discovered datasets.")
 
@@ -1367,6 +1381,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_enq = sim_sub.add_parser("enqueue",
         help="Enqueue a simulation job without running it.")
     _add_param_args(p_enq)
+    p_enq.add_argument("--request-id", help="Reuse this key to retry the same submission safely.")
     p_enq.add_argument("--meta-file", default=None,
                        help="JSON metadata file aligned one-to-one with params.")
     p_enq.add_argument("--concept", default=None,
@@ -1386,6 +1401,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--job-id", dest="job_id", default=None,
                         help="Run an existing queued job by ID.")
     _add_param_args(p_run)
+    p_run.add_argument("--request-id", help="Reuse this key when creating and running a job.")
 
     p_status = sim_sub.add_parser("status", help="Show job status.")
     p_status.add_argument("job_id")
@@ -1430,6 +1446,7 @@ def build_parser() -> argparse.ArgumentParser:
     alpha_sub.required = True
 
     p_alpha_list = alpha_sub.add_parser("list", help="List alpha registry entries.")
+    p_alpha_list.add_argument("--sync-active", action="store_true")
     p_alpha_list.add_argument("--status", default=None,
                               choices=["candidate", "simulated", "promoted", "rejected", "failed"],
                               help="Filter by alpha status (candidate, simulated, promoted, rejected, failed).")
@@ -1473,6 +1490,8 @@ def build_parser() -> argparse.ArgumentParser:
                               help="Newline text file or JSON array of target alpha IDs.")
     p_alpha_corr.add_argument("--field", default="pnl",
                               help="PnL field to correlate (default: pnl).")
+    p_alpha_corr.add_argument("--target-scope", choices=["active"])
+    p_alpha_corr.add_argument("--transform", choices=["diff", "raw"])
     p_alpha_corr.add_argument("--min-overlap", type=int, default=2,
                               help="Minimum overlapping dates required per target (default: 2).")
     p_alpha_corr.add_argument("--refresh-pnl", action="store_true",

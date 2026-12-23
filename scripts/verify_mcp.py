@@ -107,7 +107,7 @@ async def verify(report, live):
             rows = (await call("datasets_show", dataset_id="analyst10", limit=1))["data"]["rows"]
             field = rows[0]["Field"]
             assert (await call("datasets_search", query=field, limit=1))["data"]
-            await call("datasets_scopes")
+            assert (await call("datasets_scopes"))["cache_backend"] == "legacy_csv"
             exported = (await call("datasets_export_fields", dataset_id="analyst10", output="fields.csv"))["data"]
             assert Path(exported["output"]).is_file()
             await call("operators_search", limit=101, expect_error=True)
@@ -122,12 +122,17 @@ async def verify(report, live):
             await call("generate_preview", template_name="verify", pools={}, expect_error=True)
             params = (await call("generate_file", **recipe))["data"]["output"]
             assert (await call("simulations_validate", params_file=params))["data"]["valid"]
-            queued = await call("simulations_submit", mode="enqueue", params_file=params, concept="verification")
+            submission = dict(mode="enqueue", params_file=params, concept="verification", request_id="verify-queue")
+            queued = await call("simulations_submit", **submission)
             job_id = queued["job_id"]
+            assert (await call("simulations_submit", **submission))["job_id"] == job_id
+            await call("simulations_submit", mode="enqueue", code="rank(close)", request_id="verify-queue",
+                       expect_error=True)
             assert (await call("simulations_list"))["data"][0]["id"] == job_id
             assert (await call("simulations_inspect", job_id=job_id))["status"] == "pending"
             assert (await call("simulations_inspect", job_id=job_id, view="results"))["data"]["rows"] == []
             await call("simulations_manage", job_id=job_id, action="stop")
+            assert (await call("simulations_inspect", job_id=job_id))["status"] == "stopped"
             await call("simulations_manage", job_id=job_id, action="cleanup_stale")
             assert (await call("backtests_list"))["total"] == 1
             for view in ("summary", "filter", "score", "diversity"):
@@ -196,6 +201,8 @@ async def verify(report, live):
             call = caller(client)
             pending = await call("auth_login", send_to_telegram=True)
             assert pending["telegram_message_id"] == 123
+            auth = (await call("auth_status"))["data"]
+            assert auth["persona_created_at"] and auth["next_action"] == "complete"
             renewed = await call("auth_login", action="renew", send_to_telegram=True)
             assert renewed["persona_url"] != pending["persona_url"]
             assert (await call("auth_login", action="complete"))["status"] == "logged_in"
@@ -203,10 +210,15 @@ async def verify(report, live):
             assert (await call("operators_search"))["total"] == 1
             await finish(call, await call("datasets_refresh", dataset_id="example", universes=["TOP3000"]))
             assert (await call("datasets_show", dataset_id="example"))["data"]["rows"][0]["Field"] == "close"
-            simulation = await call("simulations_submit", mode="run", code="rank(volume)")
+            run = dict(mode="run", request_id="verify-run", params=[{"code": "rank(volume)", "label": "volume"}])
+            simulation = await call("simulations_submit", **run)
             await finish(call, simulation)
+            retry = await call("simulations_submit", **run)
+            assert retry["job_id"] == simulation["job_id"] and retry["status"] == "done"
+            assert "operation_id" not in retry
             result = await call("simulations_inspect", view="results", job_id=simulation["job_id"])
             assert result["data"]["rows"][0]["sharpe"] == 1.8
+            assert result["data"]["rows"][0]["label"] == "volume"
             await finish(call, await call("simulations_manage", action="reconcile", job_id=simulation["job_id"]))
             auto = await call("evolution_run", mode="auto_run", template="rank({field})",
                               pools={"field": ["volume"]}, rounds=1, evolution={"generations": 1, "top_k": 1})
@@ -216,6 +228,12 @@ async def verify(report, live):
             assert pnl["result"]["record_count"] == 3
             corr = await finish(call, await call("alphas_correlation", identifier="Example1", targets=["Example2"]))
             assert corr["result"]["correlations"]["items"][0]["correlation"] > 0.999
+            assert corr["result"]["transform"] == "diff"
+            await finish(call, await call("alphas_correlation", action="sync_active"))
+            assert (await call("alphas_list", platform_active=True))["total"] == 2
+            await call("alphas_correlation", action="record", identifier="Example1", value=0.33)
+            todo = await call("alphas_correlation", action="pending", target_scope="active")
+            assert [row["alpha_id"] for row in todo["data"]] == ["Example2"]
             assert (await call("telegram_chat_id", write_env=True))["data"]["selected_chat_id"] == "42"
             for name in ("progress", "status"):
                 assert (await call("telegram_notify", report=name))["data"]["status"] == "sent"

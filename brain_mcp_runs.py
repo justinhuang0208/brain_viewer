@@ -110,6 +110,11 @@ def execute(directory, args):
             with (directory / "stderr.log").open("rb") as log:
                 log.seek(max(0, log.seek(0, 2) - 2048))
                 result = decode_result(output, code, log.read().decode(errors="replace"))["data"]
+                if command in ("simulate run", "evolution auto-run") and isinstance(result, dict):
+                    if result.get("status") == "stopped":
+                        return state(directory, status="stopped", command=command)
+                    if result.get("status") == "login_expired":
+                        raise ValueError(f"login_expired: {result.get('error') or 'Refresh login and retry.'}")
                 if isinstance(result, dict) and result.get("status") == "failed":
                     raise ValueError(result.get("error") or result.get("message") or "Job failed. Inspect the job for details.")
         state(directory, status="done", command=command)

@@ -82,6 +82,16 @@ PYCONFIG
 
 Merge the `brain-viewer` entry into the client's configuration and reload the client. To verify the connection, find `operators_show` in the tool list and call it with `{"name":"ts_rank"}`. The result includes the cached FASTEXPR definition.
 
+## Using params files outside the default workspace
+
+**Set `BRAIN_MCP_WORKSPACE` in the MCP server environment** to the absolute path of your experiment directory, then restart the stdio server. For example, with `BRAIN_MCP_WORKSPACE=/home/me/research`, this call reads two files under `/home/me/research/grid`.
+
+```json
+{"params_file":"grid/batch.json","meta_file":"grid/labels.json"}
+```
+
+Pass those arguments to `simulations_validate`, then to `simulations_submit` with `mode="enqueue"` when ready to spend quota. Paths may include subdirectories. Resolved paths must stay within an allowed root. The default workspace is `.brain_cli/mcp_files/`. Strategy files may also come from the project’s `alphas/` directory. Acceptable params formats are JSON arrays, CSV, or Python files containing a literal `DATA` list. A meta file is a JSON array of objects in input order. An inline `params` list also works.
+
 ## BRAIN login
 
 For live API requests, create a local `credentials.json` in the repository root using your BRAIN account.
@@ -150,7 +160,25 @@ Exports and experiment input files use `.brain_cli/mcp_files/` by default. Set `
 
 **Background operations.** A long command returns an `operation_id`. Poll `operations_status` until it reports `done`, `failed`, `interrupted` or `stopped`. Keep the returned ID across client restarts. Completed JSON commands include a paged result and the full local `output_file`. A research `job_id` identifies the simulation or evolution entry used by the inspect and stop tools. `operations_stop_service` requests shutdown of an MCP-started worker or Telegram poller by its operation ID. The worker includes a Telegram poller.
 
-**Repeat the verification.** Run `python scripts/verify_mcp.py` in the server environment. The script creates a temporary project and exercises the stdio protocol, including persistence across connections. It runs write workflows with fixture credentials and simulated HTTP responses. Add `--live` to verify the saved login and retrieve official USA simulation settings, operator metadata, and the `pv1` field catalog for TOP3000. The check uses a temporary cache, renders `rank(volume)` from the returned field, and validates it locally. The report records tool names, durations, response sizes, expected errors and the overall result in `.brain_cli/mcp_verification.json`. Use `--report PATH` to choose another location.
+### Recovery and inspection
+
+- For a retryable submission, pass `request_id` to `simulations_submit` or `--request-id` to `simulate enqueue` or `simulate run`. Retry with the same inputs and key to retrieve the same job, including after cancellation or completion. Changing the input with the same key is an error. A new key requests another run. Without a key, the ordered list of caller-supplied item UUIDs identifies the request if every item has one. Other unkeyed submissions create new jobs.
+- Jobs stay in `preparing` while the registry records the batch. If publication fails, retry with the same key. The worker only claims `pending` jobs. It moves legacy jobs with progress and invalid pending manifests to `needs_reconcile` so later jobs can run. Inspect the manifest before deciding how to recover those items.
+- Run the persistent worker to enable automatic recovery of interrupted worker jobs created with this version. The worker must itself be restarted after a host reboot. Keep all executors on the same local filesystem and version. A process lease prevents competing execution or reconciliation. `simulations_inspect` reports `heartbeat_at`, `executor_alive`, `auth_waiting`, `resume_count` and `fully_successful`. A heartbeat is written every 15 seconds, including during network waits. A slow heartbeat alone never authorizes takeover.
+- Pending cancellation is terminal. Manual `cleanup_stale` stops dead jobs. Worker scans can requeue interrupted jobs with saved item state. Legacy jobs and evolution-owned children are excluded from automatic takeover. Use `simulations_manage(action="reconcile", job_id=...)` to retrieve accepted work from a stopped job. Reconciliation uses only GET with an existing session and never starts new simulations.
+- The worker resumes known URLs or fetches known alpha IDs. It submits items recorded as pending and retries confirmed 429 responses or connection timeouts within the saved budget. A lost response, ambiguous HTTP 5xx, missing Location or interrupted POST becomes `submit_unknown`. Inspect these manually before creating another job. A stop cannot retract a request already sent.
+- Use `view="results"` for successful rows including `uuid`, zero-based `input_index`, `label`, `meta`, `settings` and `alpha_id`. A params label wins over a meta label. The CSV retains its original columns. Use `view="details"` for errors, retry state and remaining items. A job with known item failures can still finish as `done`.
+- `worker_status` includes Telegram polling health, the last successful poll, errors and restart count. After three handler failures the poller saves the update ID, timestamps, attempt count and exception type in `.brain_cli/telegram/quarantine/` and advances the offset. A process crash after handling but before saving the offset can repeat an action. Three consecutive polling failures trigger a worker-managed restart. `auth_status` reports the earliest known cookie expiry as an estimate and returns null when unavailable. Follow `next_action` after Persona verification. Use `renew` on HTTP 410.
+
+### Local research checks
+
+- Validation warns on an estimated operator count above 64 and SQLite field coverage below 50% within the selected scope. Counts include function calls and common operators. These are heuristics. Missing cache data gives no coverage guarantee.
+- `datasets_scopes` distinguishes SQLite, legacy CSV and missing data. Check `universe_details` for the most recent full and partial refresh. `datasets_refresh(incremental=true)` skips previously completed universes. Omit incremental mode to update stale data. Old caches without reliable full-refresh markers are treated as unknown.
+- `alphas_correlation` defaults to `transform="diff"` for cumulative `pnl`. Pearson pairs only differences with identical start and end dates. The first observation has no difference. Other fields default to raw values. Use `transform="raw"` for the previous calculation. A constant series has undefined correlation.
+- Use `alphas_correlation(action="sync_active")` to fetch a complete ACTIVE snapshot, then `alphas_list(platform_active=true)` to read it or `target_scope="active"` to compare against it, excluding the base ID. Sync is explicit. Check `fetched_at` and refresh as needed. This snapshot is independent of local promote/reject decisions and the PnL cache.
+- For manually observed platform results use `alphas_correlation(action="record", identifier="Example1", kind="self", value=0.35)`. Use `kind="prod"` for production correlation. For a dash, omit value and set `result_status="unknown"`. Other states include `computing`, `rate_limited` and `failed`. Optional `retry_after` is in seconds. Read `action="history"` with the same identifier or use `action="pending"` with `targets` or `target_scope="active"`. Check `eligible` before querying. A changed active snapshot makes previous self results stale. These actions store local records only.
+
+**Repeat the verification.** Run `python3 -m unittest discover -s scripts -v` for offline fault injection on Linux. Run `python scripts/verify_mcp.py` in the server environment. The script creates a temporary project and exercises the stdio protocol, including persistence across connections. It runs write workflows with fixture credentials and simulated HTTP responses. Add `--live` to verify the saved login and retrieve official USA simulation settings, operator metadata, and the `pv1` field catalog for TOP3000. The check uses a temporary cache, renders `rank(volume)` from the returned field, and validates it locally. The report records tool names, durations, response sizes, expected errors and the overall result in `.brain_cli/mcp_verification.json`. Use `--report PATH` to choose another location.
 
 ## CLI reference
 
@@ -313,7 +341,9 @@ Use `simulate options` to fetch the official `OPTIONS /simulations` schema from 
 
 Simulation jobs send one Telegram message after the job finishes, regardless of how many simulation items it contains. Telegram must be configured with `TELEGRAM_BOT_API_TOKEN` or `TELEGRAM_BOT_TOKEN`, plus `TELEGRAM_CHAT_ID`; if it is not configured, the completion notification is skipped and logged.
 
-If a previous item failed after WQ accepted the simulation, run `simulate reconcile <job_id> --json`. Reconcile checks failed items with `simulation_url`; when WQ now returns `COMPLETE` or `WARNING` with an alpha ID, it fetches `/alphas/<alpha_id>`, appends the result CSV row if missing, updates the alpha registry, moves the item to completed, and increments `recovered_count`.
+After an interruption, `simulate reconcile <job_id> --json` resolves legacy items against the input parameters before fetching results. It reports `still_running`, `ambiguous`, `unresolved` and `not_started` separately. Conflicting URLs, alpha IDs, expressions or settings require review. The client accepts only BRAIN HTTPS simulation URLs and rejects result redirects.
+
+Reconciliation restores the first committed metrics for each job and item UUID from the registry. It can also backfill missing registry entries from completed manifest rows. Verified rows replace matching CSV placeholders by alpha ID. Other CSV rows remain on disk until verified. `simulate results` and MCP result pages read completed manifest rows, including genuine zero metrics. Keep manual CSV edits in a separate export.
 
 Alpha registry state is stored in `.brain_cli/alphas.sqlite`. This registry is an index over alpha code, WQ platform alpha IDs, simulation attempts, and lifecycle events; it does not replace job JSON or result CSV files. `simulate enqueue` records candidate alphas, and completed/failed simulations update the registry with metrics, links, errors, and history events.
 
