@@ -1,0 +1,55 @@
+name: MCP release checks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'server.json'
+      - '.github/workflows/mcp-release-checks.yml'
+      - '**.py'
+      - 'README.md'
+      - 'operators/**'
+      - 'datasets/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CLI and MCP test dependencies
+        run: python -m pip install pandas requests python-dotenv 'mcp==1.30.0' jsonschema
+      - name: Validate official MCP registry schema
+        run: |
+          python - <<'PY'
+          import json
+          import urllib.request
+          import jsonschema
+
+          with open("server.json", encoding="utf-8") as fh:
+              server = json.load(fh)
+          with urllib.request.urlopen(server["$schema"], timeout=30) as response:
+              schema = json.load(response)
+          jsonschema.validate(server, schema)
+          assert server["name"] == "io.github.justinhuang0208/brain-viewer"
+          assert server["websiteUrl"].startswith("https://")
+          print("Registry metadata validated.")
+          PY
+      - name: Offline recovery and worker tests
+        run: python -m unittest discover -s scripts -v
+      - name: Offline MCP stdio verification
+        run: python scripts/verify_mcp.py --report mcp-verification.json
+      - name: Preserve verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcp-verification
+          path: mcp-verification.json
+          if-no-files-found: ignore
