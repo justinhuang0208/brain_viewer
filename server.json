@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.justinhuang0208/brain-viewer",
+  "title": "Brain Viewer",
+  "description": "WorldQuant BRAIN MCP server for alpha research, simulations, and backtest analysis.",
+  "repository": {
+    "url": "https://github.com/justinhuang0208/brain_viewer",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/justinhuang0208/brain_viewer#connect-an-mcp-client",
+  "version": "0.1.0"
+}
