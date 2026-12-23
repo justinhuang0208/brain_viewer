@@ -1,6 +1,33 @@
-# WorldQuant BRAIN CLI and MCP Server
+# Brain Viewer: WorldQuant BRAIN MCP Server & Python CLI
 
-`brain_viewer` provides a Python CLI for researching alphas on WorldQuant BRAIN and a local Model Context Protocol (MCP) server for coding agents. Search dataset fields and FASTEXPR operators, validate formulas, run simulations, and review backtest results and daily PnL. The CLI has 11 command groups. The MCP server exposes the same workflows through 42 tools.
+**AI-powered alpha research, automated simulations, and backtest analysis for WorldQuant BRAIN.**
+
+Brain Viewer (`brain_viewer`) connects coding agents such as Codex, Claude Code, and Pi Agent to WorldQuant BRAIN through a local Model Context Protocol (MCP) server. It also provides a standalone Python CLI and a desktop application for quantitative research.
+
+The CLI includes 11 command groups, and the MCP server exposes 42 tools for exploring datasets, validating FASTEXPR formulas, running simulations, and analyzing results.
+
+## Key features
+
+- **Alpha research:** search BRAIN datasets and FASTEXPR operators, generate candidate formulas from templates, and validate simulation settings.
+- **Automated simulations:** enqueue batches, track progress, recover interrupted jobs, and avoid duplicate submissions with request IDs.
+- **Backtesting and correlation analysis:** inspect performance metrics, daily PnL, and correlations against an ACTIVE alpha snapshot.
+- **AI agent integration:** connect Codex, Claude Code, Pi Agent, or other local stdio MCP clients.
+- **Local research tools:** maintain an alpha registry, refresh dataset caches incrementally, and receive Telegram job notifications.
+
+## Research workflow
+
+```mermaid
+flowchart LR
+    A["Codex / Claude Code / Pi Agent"] --> B["Brain Viewer MCP Server"]
+    C["Python CLI / Desktop App"] --> D["Research Services"]
+    B --> D
+    D --> E["Dataset & Operator Search"]
+    D --> F["Alpha Validation & Simulation"]
+    D --> G["Backtest & Correlation Analysis"]
+    F --> H["WorldQuant BRAIN API"]
+```
+
+A WorldQuant BRAIN account is required for live platform requests. Local operator lookup and formula validation can be used before login. Brain Viewer is an independent project and is not an official WorldQuant product.
 
 [CLI quick start](#cli-quick-start) · [Connect an MCP client](#connect-an-mcp-client) · [BRAIN login](#brain-login) · [CLI to MCP reference](#cli-to-mcp-reference) · [CLI reference](#cli-reference) · [Desktop app](#desktop-app)
 
