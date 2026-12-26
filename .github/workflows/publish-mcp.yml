@@ -1,10 +1,14 @@
-name: Publish Brain Viewer to PyPI and MCP Registry
+name: Publish Brain Viewer to GitHub, PyPI and MCP Registry
 
 on:
+  # Only the v0.3.0 merge from the specified main revision can launch via push.
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-mcp.yml']
   workflow_dispatch:
     inputs:
       confirm_publish:
-        description: 'Publish the checked distribution to PyPI and the public MCP Registry'
+        description: 'Publish the checked release to GitHub, PyPI and the public MCP Registry'
         required: true
         type: boolean
         default: false
@@ -18,10 +22,61 @@ concurrency:
 
 jobs:
   checks:
-    if: github.repository == 'justinhuang0208/brain_viewer' && github.ref == 'refs/heads/main' && inputs.confirm_publish == true
+    if: >-
+      github.repository == 'justinhuang0208/brain_viewer' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.confirm_publish == true) ||
+       (github.event_name == 'push' && github.event.before == 'efa93b3e8f4493f936f5554ff6aed4ce8cba9291' &&
+        startsWith(github.event.head_commit.message, 'Release Brain Viewer v0.3.0')))
     uses: ./.github/workflows/mcp-release-checks.yml
-  pypi:
+  release:
     needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+      - name: Publish the verified wheel and source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(jq -er '.version' server.json)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$version" = 0.3.0
+          fi
+          tag="v$version"
+          (cd dist && sha256sum *.whl *.tar.gz) > SHA256SUMS
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release download "$tag" --dir previous
+            (cd previous && sha256sum --check ../SHA256SUMS)
+          else
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              echo "Refusing to reuse a pre-existing tag without a matching release."
+              exit 1
+            fi
+            python - "$version" <<'PY'
+          from pathlib import Path
+          import sys
+          version = sys.argv[1]
+          section = Path("CHANGELOG.md").read_text().split(f"\n## {version}\n", 1)[1].split("\n## ", 1)[0]
+          root = f"https://github.com/justinhuang0208/brain_viewer/blob/v{version}/"
+          for name in ("README.md", "SECURITY.md"):
+              section = section.replace("](" + name, "](" + root + name)
+          Path("notes.md").write_text(section.strip() + "\n")
+          PY
+            gh release create "$tag" dist/*.whl dist/*.tar.gz SHA256SUMS \
+              --target "$GITHUB_SHA" --title "Brain Viewer $tag" --notes-file notes.md --latest
+          fi
+  pypi:
+    needs: release
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

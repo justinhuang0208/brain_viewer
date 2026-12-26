@@ -1,6 +1,6 @@
 # Runtime dependency review
 
-This snapshot covers a clean installation of the 0.3.0 preview wheel on CPython 3.12
+This snapshot covers a clean installation of the 0.3.0 wheel on CPython 3.12
 for Linux. The resolver installed five direct and 31 indirect dependencies. Versions can
 vary by OS, Python and install date. Build backends and test tools are outside this list.
 

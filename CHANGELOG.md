@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0
 
 ### Upgrading from 0.2.0
 
@@ -13,12 +13,10 @@ Pulling into an old checkout can delete previously tracked catalogs.
 - Honor proxy and CA bundle settings for `doctor --live` and `init --refresh` while
   keeping cookie-only authentication. Distinguish TLS, proxy and connectivity
   failures from HTTP access denials without printing private connection details.
-
 - Add guided `brain-viewer init` with offline setup and optional login and catalog seeding.
 - Add `brain-viewer doctor` for local configuration, data and stdio checks. Opt in to
   a saved-session check with `--live`. Both commands support noninteractive JSON output.
 - Keep Persona progress links out of JSON login logs and restrict saved cookie deserialization.
-
 - Package the CLI and local stdio server as `brain-viewer` and `brain-viewer-mcp`.
   Installed commands share a private data home. The checkout launchers retain their
   old default for compatibility.

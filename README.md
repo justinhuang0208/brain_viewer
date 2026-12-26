@@ -6,7 +6,7 @@ Brain Viewer (`brain_viewer`) connects coding agents such as Codex, Claude Code,
 
 The CLI includes 11 command groups plus `init`, `doctor` and `migrate`, and the MCP server exposes 42 tools for exploring datasets, validating FASTEXPR formulas, running simulations, and analyzing results.
 
-[Setup and diagnostics](#setup-and-diagnostics) · [First use](#first-run-without-an-account) · [Upgrade safely](#local-storage-and-upgrades) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) · [Dependency licenses](THIRD_PARTY.md)
+[Setup and diagnostics](#setup-and-diagnostics) · [First use](#first-run-without-an-account) · [Upgrade safely](#local-storage-and-upgrades) · [Changes](https://github.com/justinhuang0208/brain_viewer/blob/v0.3.0/CHANGELOG.md) · [Security](https://github.com/justinhuang0208/brain_viewer/blob/v0.3.0/SECURITY.md) · [Dependency licenses](https://github.com/justinhuang0208/brain_viewer/blob/v0.3.0/THIRD_PARTY.md)
 
 ## Key features
 
@@ -48,7 +48,7 @@ availability and quotas of the signed-in account. An account alone does not guar
 ## License and data
 
 The original Brain Viewer software, documentation and synthetic test fixtures are licensed
-under the [Apache License 2.0](LICENSE). This license grants no rights to WorldQuant services,
+under the [Apache License 2.0](https://github.com/justinhuang0208/brain_viewer/blob/v0.3.0/LICENSE). This license grants no rights to WorldQuant services,
 trademarks, third-party datasets, operator documentation, credentials or account-specific results.
 Their respective agreements govern use and redistribution. Dependencies retain their own licenses.
 
@@ -69,27 +69,28 @@ and refresh the specific catalogs you need. Offline tests generate fictional dat
 
 <!-- mcp-name: io.github.justinhuang0208/brain-viewer -->
 
-## Package preview (0.3.0)
+## Install Brain Viewer 0.3.0
 
-Python 3.11+ on macOS or Linux. This branch can be tested before the PyPI release.
-From a checkout with uv installed, run:
+Use Python 3.11 or later on macOS or Linux. For an existing checkout, read the
+[upgrade instructions](#local-storage-and-upgrades) before initializing a data home.
+
+The [GitHub release](https://github.com/justinhuang0208/brain_viewer/releases/tag/v0.3.0)
+provides a wheel, source distribution and checksums. Install the release wheel with uv:
 
 ```bash
-uv build
-uvx --from ./dist/brain_viewer_mcp-0.3.0-py3-none-any.whl brain-viewer simulate validate-params --code 'rank(volume)' --json
+uv tool install https://github.com/justinhuang0208/brain_viewer/releases/download/v0.3.0/brain_viewer_mcp-0.3.0-py3-none-any.whl
 ```
 
-For an MCP client use command `uvx` and arguments
-`["--from", "/absolute/path/to/brain_viewer_mcp-0.3.0-py3-none-any.whl", "brain-viewer-mcp"]`.
-After the official PyPI release, use `uvx brain-viewer-mcp@0.3.0` or install
-`uv tool install brain-viewer-mcp==0.3.0` for persistent workers. Verify the publisher
-before using a public package. Stop workers before upgrading or clearing uv caches.
+For [PyPI](https://pypi.org/project/brain-viewer-mcp/0.3.0/), verify the project and
+version before installing with `uv tool install brain-viewer-mcp==0.3.0`. Choose one
+installation method. Use the installed `brain-viewer-mcp` executable for persistent
+workers. Stop workers before upgrading or clearing uv caches.
 
 ### Setup and diagnostics
 
 **Upgrading from a checkout?** [Migrate first](#local-storage-and-upgrades).
 Migration needs an empty destination. For a new install use the commands below after
-installing the package. In a preview checkout use `.venv/bin/brain-viewer` instead of
+installing the package. In a source checkout use `.venv/bin/brain-viewer` instead of
 `brain-viewer` or activate the virtual environment.
 
 ```bash
@@ -151,7 +152,7 @@ account has API permission. Diagnostics omit proxy URLs and raw exceptions.
 
 ### First run without an account
 
-From the preview checkout, install the local package in a new environment. Skip this
+From the source checkout, install the local package in a new environment. Skip this
 example if you are upgrading an existing installation and follow the migration section.
 The build and dependency installation need network access. The checks use an empty
 temporary home and make no BRAIN requests.
@@ -202,8 +203,8 @@ creates a private backup next to the new data home and validates a formula offli
 (
   set -eu
   old="$(pwd -P)"
-  new="$HOME/brain-viewer-preview"
-  git clone --depth 1 --branch codex/brain-viewer-pypi-0.3.0 https://github.com/justinhuang0208/brain_viewer.git "$new"
+  new="$HOME/brain-viewer-0.3.0"
+  git clone --depth 1 --branch v0.3.0 https://github.com/justinhuang0208/brain_viewer.git "$new"
   bash "$new/scripts/upgrade_local.sh" "$old"
 )
 ```
@@ -230,7 +231,7 @@ The optional `--backup` saves a verified copy of the selected files before rewri
 job paths. It skips transient CLI locks. Keep the hidden backup metadata with the copy.
 To restore, stop services and run `brain-viewer migrate --from /absolute/path/to/backup`
 with a new, empty `BRAIN_VIEWER_HOME`. Confirm the data before changing clients.
-Backups contain secrets. Protect them as described in [Security](SECURITY.md).
+Backups contain secrets. Protect them as described in [Security](https://github.com/justinhuang0208/brain_viewer/blob/v0.3.0/SECURITY.md).
 
 For a fresh account, keep `credentials.json` under the selected home (mode 0600)
 and use `brain-viewer auth login-status --json`. Follow the BRAIN login steps below,
@@ -241,7 +242,7 @@ substituting `brain-viewer` for `python brain_cli.py`. Telegram reads .env from 
 Clone the repository and create a Python 3.11 environment. The following commands run in a macOS or Linux shell.
 
 ```bash
-git clone --branch codex/brain-viewer-pypi-0.3.0 https://github.com/justinhuang0208/brain_viewer.git
+git clone --branch v0.3.0 https://github.com/justinhuang0208/brain_viewer.git
 cd brain_viewer
 conda create -n brain python=3.11 pip -y
 conda activate brain
@@ -257,6 +258,24 @@ python brain_cli.py simulate validate-params --code 'rank(volume)' --json
 Check `data.valid` for the result. A local check cannot guarantee platform acceptance.
 
 ## Connect an MCP client
+
+For an installed package, use `brain-viewer-mcp` as the stdio command with no arguments.
+Use an absolute path if the client does not inherit your shell PATH. To launch the pinned
+PyPI package with uvx, use the following client configuration:
+
+```json
+{
+  "mcpServers": {
+    "brain-viewer": {
+      "command": "uvx",
+      "args": ["brain-viewer-mcp@0.3.0"]
+    }
+  }
+}
+```
+
+The following examples use the source checkout instead. Checkout launchers use the
+repository root by default. Set an absolute `BRAIN_VIEWER_HOME` to share installed state.
 
 From the repository root, with the Python environment active, install the server dependency. Capture the two absolute paths the client will use to start the server over stdio. Run the commands for your client in the same shell.
 
