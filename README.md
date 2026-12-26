@@ -27,9 +27,56 @@ flowchart LR
     F --> H["WorldQuant BRAIN API"]
 ```
 
-A WorldQuant BRAIN account is required for live platform requests. Local operator lookup and formula validation can be used before login. Brain Viewer is an independent project and is not an official WorldQuant product.
+A WorldQuant BRAIN account is required for live platform requests. Formula validation and cached operator lookup work before login. Brain Viewer is an independent project and is not an official WorldQuant product.
 
 [CLI quick start](#cli-quick-start) · [Connect an MCP client](#connect-an-mcp-client) · [BRAIN login](#brain-login) · [CLI to MCP reference](#cli-to-mcp-reference) · [CLI reference](#cli-reference) · [Local data](#local-data)
+
+<!-- mcp-name: io.github.justinhuang0208/brain-viewer -->
+
+## Package preview (0.3.0)
+
+Python 3.11+ on macOS or Linux. This branch can be tested before the PyPI release.
+From a checkout with uv installed, run:
+
+```bash
+uv build
+uvx --from ./dist/brain_viewer_mcp-0.3.0-py3-none-any.whl brain-viewer simulate validate-params --code 'rank(volume)' --json
+```
+
+For an MCP client use command `uvx` and arguments
+`["--from", "/absolute/path/to/brain_viewer_mcp-0.3.0-py3-none-any.whl", "brain-viewer-mcp"]`.
+After the official PyPI release, use `uvx brain-viewer-mcp@0.3.0` or install
+`uv tool install brain-viewer-mcp==0.3.0` for persistent workers. Verify the publisher
+before using a public package. Stop workers before upgrading or clearing uv caches.
+
+### Local storage and upgrades
+
+The installed commands use `~/.brain-viewer`. The checkout launchers below still default
+to the repository root. Both honor an absolute `BRAIN_VIEWER_HOME`. To reuse trusted
+v0.2 data without copying, set this variable to the old checkout in both the CLI and
+MCP client. Restart clients after changing it. Use a separate `BRAIN_MCP_WORKSPACE`
+for experiment inputs and exports. Keep credentials outside the workspace.
+The wheel includes no account files, BRAIN catalogs or user templates. Formula validation
+works offline. Operator lookup requires a populated cache. After login run
+`brain-viewer operators refresh` and refresh the desired datasets, or reuse the checkout cache.
+
+To copy into an **empty** home, stop all old servers, workers and pollers and finish
+outstanding jobs. Run this **before** the first installed CLI or MCP startup:
+
+```bash
+brain-viewer migrate --from /absolute/path/to/trusted/brain_viewer
+```
+
+Migration copies credentials, cookies, pending Persona state, .env, .brain_cli,
+data, datasets, operators, alphas and templates. It leaves originals intact and
+rejects symlinks, active jobs and nonempty destinations. It updates local job result
+paths. External workspaces, custom database overrides and paths embedded in user files
+remain your responsibility. Only import trusted data because legacy sessions use pickle.
+Do not run two workers against separate copies of the same queue.
+
+For a fresh account, keep `credentials.json` under the selected home (mode 0600)
+and use `brain-viewer auth login-status --json`. Follow the BRAIN login steps below,
+substituting `brain-viewer` for `python brain_cli.py`. Telegram reads .env from the same home.
 
 ## CLI quick start
 
@@ -121,7 +168,7 @@ Pass those arguments to `simulations_validate`, then to `simulations_submit` wit
 
 ## BRAIN login
 
-For live API requests, create a local `credentials.json` in the repository root using your BRAIN account.
+For live API requests, create a local `credentials.json` in the data home (the repository root for checkout launchers) using your BRAIN account.
 
 ```json
 {

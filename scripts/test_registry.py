@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from alpha_registry import AlphaRegistry
+from brain_viewer.alpha_registry import AlphaRegistry
 
 
 class RegistryMigrationTests(unittest.TestCase):
@@ -14,7 +14,7 @@ class RegistryMigrationTests(unittest.TestCase):
         self.registry = AlphaRegistry(self.path)
 
     def record(self, alpha_id, day):
-        with patch("alpha_registry.utc_now", return_value=f"2025-01-{day:02d}T00:00:00+00:00"):
+        with patch("brain_viewer.alpha_registry.utc_now", return_value=f"2025-01-{day:02d}T00:00:00+00:00"):
             self.registry.record_simulation("rank(close)", job_id=str(day), status="done",
                                             alpha_id=alpha_id, metrics={"sharpe": day})
 

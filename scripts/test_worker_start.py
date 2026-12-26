@@ -13,15 +13,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-import brain_cli
-import brain_worker as worker
+from brain_viewer import brain_cli
+from brain_viewer import brain_worker as worker
 
 
 class WorkerStartup(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for src in Path(worker.SCRIPT_DIR).glob("*.py"):
-            shutil.copyfile(src, root / src.name)
+        shutil.copytree(Path(worker.SCRIPT_DIR) / "brain_viewer", root / "brain_viewer")
+        shutil.copyfile(Path(worker.SCRIPT_DIR) / "brain_cli.py", root / "brain_cli.py")
         # Empty queue, no credentials, no inherited bot tokens or dotenv files.
         (root / ".env").touch()
         self.root = root
@@ -36,7 +36,7 @@ class WorkerStartup(unittest.TestCase):
         popen = subprocess.Popen
 
         def spawn(*args, **kwargs):
-            child = popen(*args, **kwargs, env={"PYTHONDONTWRITEBYTECODE": "1",
+            child = popen(*args, **kwargs, env={"BRAIN_VIEWER_HOME": str(root), "PYTHONDONTWRITEBYTECODE": "1",
                                                "OPENBLAS_NUM_THREADS": "1"})
             self.children.append(child)
             return child

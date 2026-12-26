@@ -14,8 +14,8 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-CLI_STATE_DIR = os.path.join(SCRIPT_DIR, ".brain_cli")
+from .paths import HOME
+CLI_STATE_DIR = os.path.join(HOME, ".brain_cli")
 DEFAULT_DB_PATH = os.path.join(CLI_STATE_DIR, "alphas.sqlite")
 SQLITE_BUSY_TIMEOUT_MS = 30000
 

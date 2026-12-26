@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "brain-viewer-mcp"
+version = "0.3.0"
+description = "Local MCP server and Python CLI for WorldQuant BRAIN alpha research"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["mcp==1.30.0", "pandas>=2", "requests>=2.31", "python-dotenv>=1", "pydantic>=2"]
+classifiers = ["Operating System :: POSIX", "Operating System :: MacOS"]
+
+[project.scripts]
+brain-viewer-mcp = "brain_viewer.brain_mcp:main"
+brain-viewer = "brain_viewer.entry:main"
+
+[project.urls]
+Homepage = "https://github.com/justinhuang0208/brain_viewer"
+Issues = "https://github.com/justinhuang0208/brain_viewer/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["brain_viewer"]
+only-packages = true
+
+[tool.hatch.build]
+include = ["/brain_viewer/*.py"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/brain_viewer/*.py", "/README.md", "/pyproject.toml"]

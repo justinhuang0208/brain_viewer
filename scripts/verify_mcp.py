@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 async def connect(root, *, live_cache=False):
     env = dict(os.environ)
     env.pop("BRAIN_MCP_WORKSPACE", None)
+    env["BRAIN_VIEWER_HOME"] = str(root.resolve())
     if root != ROOT:
         env["BRAIN_ALPHA_REGISTRY_PATH"] = str(root.resolve() / ".brain_cli" / "alphas.sqlite")
         if (root / "transport/sitecustomize.py").is_file():
@@ -33,7 +34,9 @@ async def connect(root, *, live_cache=False):
         # Keep the disposable fixture offline even if a command attempts remote access.
         if not live_cache:
             env.update(HTTPS_PROXY="http://127.0.0.1:1", HTTP_PROXY="http://127.0.0.1:1", NO_PROXY="")
-    params = StdioServerParameters(command=sys.executable, args=[str(root / "brain_mcp.py")], cwd=root, env=env)
+    installed = env.get("BRAIN_TEST_SERVER")
+    params = StdioServerParameters(command=installed or sys.executable,
+        args=[] if installed else [str(root / "brain_mcp.py")], cwd=root, env=env)
     with tempfile.TemporaryFile(mode="w+") as log:
         async with stdio_client(params, errlog=log) as streams, ClientSession(*streams) as client:
             await client.initialize()
@@ -66,8 +69,9 @@ async def verify(report, live):
 
     with tempfile.TemporaryDirectory(prefix="brain-mcp-") as tmp:
         root = Path(tmp)
-        for src in ROOT.glob("*.py"):
-            shutil.copyfile(src, root / src.name)
+        if not os.environ.get("BRAIN_TEST_SERVER"):
+            shutil.copytree(ROOT / "brain_viewer", root / "brain_viewer")
+            shutil.copyfile(ROOT / "brain_mcp.py", root / "brain_mcp.py")
         shutil.copytree(ROOT / "operators", root / "operators")
         (root / "datasets").mkdir()
         (root / "data").mkdir()
@@ -90,9 +94,9 @@ async def verify(report, live):
             report["tools"] = sorted(t.name for t in tools)
             assert all(t.description and t.annotations and t.inputSchema for t in tools)
             # Check the published command map against the parser and the actual MCP catalog.
-            sys.path.insert(0, str(root))
+            sys.path.insert(0, str(ROOT))
             from argparse import _SubParsersAction
-            from brain_cli import build_parser
+            from brain_viewer.brain_cli import build_parser
 
             def commands(parser):
                 return next(a.choices for a in parser._actions if isinstance(a, _SubParsersAction))
@@ -279,8 +283,8 @@ async def verify(report, live):
         # Read live catalogs into a private, disposable cache using the existing session.
         with tempfile.TemporaryDirectory(prefix="brain-mcp-live-") as tmp:
             root = Path(tmp)
-            for src in ROOT.glob("*.py"):
-                shutil.copyfile(src, root / src.name)
+            shutil.copytree(ROOT / "brain_viewer", root / "brain_viewer")
+            shutil.copyfile(ROOT / "brain_mcp.py", root / "brain_mcp.py")
             for name in ("credentials.json", "session.pkl", "login_time.pkl"):
                 (root / name).symlink_to(ROOT / name)
             async with connect(root, live_cache=True) as client:
@@ -302,6 +306,8 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", help="Verify saved cookies and read live simulation settings, operators, and pv1 fields from BRAIN.")
     parser.add_argument("--report", type=Path, default=ROOT / ".brain_cli/mcp_verification.json")
     args = parser.parse_args()
+    if args.live and os.environ.get("BRAIN_TEST_SERVER"):
+        parser.error("Use the source checkout for --live")
     report = {"passed": False, "calls": []}
     try:
         asyncio.run(verify(report, args.live))

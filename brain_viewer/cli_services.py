@@ -31,9 +31,9 @@ from urllib.parse import urljoin
 
 import pandas as pd
 import requests
-from alpha_registry import alpha_id_from_link, get_registry
-from job_files import atomic_text, lease
-from wq_session import (
+from .alpha_registry import alpha_id_from_link, get_registry
+from .job_files import atomic_text, lease
+from .wq_session import (
     BRAIN_API_BASE,
     BrainSession,
     alpha_url,
@@ -53,16 +53,16 @@ from wq_session import (
 # Paths / constants
 # ---------------------------------------------------------------------------
 
-SCRIPT_DIR      = os.path.dirname(os.path.abspath(__file__))
-DATASETS_DIR    = os.path.join(SCRIPT_DIR, "datasets")
-OPERATORS_DIR   = os.path.join(SCRIPT_DIR, "operators")
-TEMPLATES_DIR   = os.path.join(SCRIPT_DIR, "templates")
-ALPHAS_DIR      = os.path.join(SCRIPT_DIR, "alphas")
-DATA_DIR        = os.path.join(SCRIPT_DIR, "data")
+from .paths import HOME
+DATASETS_DIR    = os.path.join(HOME, "datasets")
+OPERATORS_DIR   = os.path.join(HOME, "operators")
+TEMPLATES_DIR   = os.path.join(HOME, "templates")
+ALPHAS_DIR      = os.path.join(HOME, "alphas")
+DATA_DIR        = os.path.join(HOME, "data")
 ALPHA_DETAILS_DIR = os.path.join(DATA_DIR, "alpha_details")
 ALPHA_PNL_DIR = os.path.join(DATA_DIR, "alpha_pnl")
-CREDS_PATH      = os.path.join(SCRIPT_DIR, "credentials.json")
-CLI_STATE_DIR   = os.path.join(SCRIPT_DIR, ".brain_cli")
+CREDS_PATH      = os.path.join(HOME, "credentials.json")
+CLI_STATE_DIR   = os.path.join(HOME, ".brain_cli")
 JOBS_DIR        = os.path.join(CLI_STATE_DIR, "jobs")
 STOP_DIR        = os.path.join(CLI_STATE_DIR, "stop")
 DATASETS_API    = f"{BRAIN_API_BASE}/data-sets"
@@ -419,7 +419,7 @@ def _row_passed_bool(value: Any) -> bool:
 
 def _notify_login_issue(reason: str, detail: str = "", cooldown_key: str = "auth-issue"):
     try:
-        from telegram_integration import send_login_issue_notification
+        from .telegram_integration import send_login_issue_notification
 
         send_login_issue_notification(reason, detail=detail, cooldown_key=cooldown_key)
     except Exception as exc:
@@ -630,7 +630,7 @@ def _pearson_correlation(left: List[float], right: List[float]) -> Optional[floa
 
 def _notify_simulation_job_complete(job: dict):
     try:
-        from telegram_integration import send_telegram_message
+        from .telegram_integration import send_telegram_message
 
         summary = job.get("summary") or {}
         result_file = job.get("result_file") or "N/A"
@@ -5322,7 +5322,7 @@ def _running_evolution_auto_run_process_jobs(existing_jobs: List[dict]) -> List[
             continue
         try:
             cwd = os.path.realpath(os.readlink(proc_dir / "cwd"))
-            if cwd != SCRIPT_DIR:
+            if cwd != str(HOME):
                 continue
             raw_cmdline = (proc_dir / "cmdline").read_bytes()
         except (FileNotFoundError, PermissionError, ProcessLookupError, OSError):

@@ -1,10 +1,10 @@
-name: Publish to MCP Registry
+name: Publish Brain Viewer to PyPI and MCP Registry
 
 on:
   workflow_dispatch:
     inputs:
       confirm_publish:
-        description: 'Publish Brain Viewer v0.2.0 to the public MCP Registry'
+        description: 'Publish the checked distribution to PyPI and the public MCP Registry'
         required: true
         type: boolean
         default: false
@@ -17,8 +17,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  checks:
     if: github.repository == 'justinhuang0208/brain_viewer' && github.ref == 'refs/heads/main' && inputs.confirm_publish == true
+    uses: ./.github/workflows/mcp-release-checks.yml
+  pypi:
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          skip-existing: true
+  publish:
+    needs: pypi
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -31,9 +48,31 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check release metadata
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+      - name: Verify PyPI artifact hashes and package ownership marker
         run: |
-          jq -e '.name == "io.github.justinhuang0208/brain-viewer" and .version == "0.2.0" and .websiteUrl == "https://github.com/justinhuang0208/brain_viewer#connect-an-mcp-client" and (.packages == null) and (.remotes == null)' server.json
+          python - <<'PYCODE'
+          import hashlib, json, pathlib, time, urllib.request, urllib.error
+          server = json.load(open("server.json"))
+          package, = server["packages"]
+          url = "https://pypi.org/pypi/brain-viewer-mcp/" + server["version"] + "/json"
+          for attempt in range(12):
+              try:
+                  with urllib.request.urlopen(url, timeout=15) as response:
+                      release = json.load(response)
+                  break
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404 or attempt == 11:
+                      raise
+                  time.sleep(5)
+          assert "mcp-name: " + server["name"] in release["info"]["description"]
+          remote = {item["filename"]: item["digests"]["sha256"] for item in release["urls"]}
+          local = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in pathlib.Path("dist").iterdir()}
+          assert local and remote == local
+          PYCODE
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
       - name: Download and verify official publisher

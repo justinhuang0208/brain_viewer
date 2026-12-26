@@ -9,9 +9,9 @@ from unittest.mock import patch
 
 import requests
 
-import cli_services as svc
-from alpha_registry import AlphaRegistry
-from cli_services import JobStore
+from brain_viewer import cli_services as svc
+from brain_viewer.alpha_registry import AlphaRegistry
+from brain_viewer.cli_services import JobStore
 
 
 def response(http=200, **payload):
@@ -225,7 +225,7 @@ class Recovery(unittest.TestCase):
         for proc in workers:
             proc.join(10)
             self.assertEqual(proc.exitcode, 0)
-        with patch("job_files.os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+        with patch("brain_viewer.job_files.os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
             JobStore.update(job, counter=-1)
         self.assertEqual(JobStore.get(job)["counter"], 80)
 
@@ -235,7 +235,7 @@ class Recovery(unittest.TestCase):
         return r
 
     def test_cli_auto_run_default_settings_reach_simulation(self):
-        import brain_cli
+        from brain_viewer import brain_cli
         command = [
             "brain_cli.py", "evolution", "auto-run", "--template", "rank({field})", "--pool", "field=close",
             "--rounds", "1", "--generations", "1", "--pop-size", "1", "--top-k", "1",
@@ -316,7 +316,7 @@ class Recovery(unittest.TestCase):
                 self.assertFalse(failure["retryable"])
 
     def test_killed_poll_resumes_in_worker(self):
-        import brain_worker
+        from brain_viewer import brain_worker
         job = svc.simulate_enqueue([dict(code="rank(close)")])
         uid = JobStore.get(job)["params"]["params"][0]["uuid"]
 
@@ -411,7 +411,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual([c.kwargs["json"]["regular"] for c in self.post.call_args_list], ["x", "y"])
 
     def test_worker_login_failure_requires_explicit_retry(self):
-        import brain_worker
+        from brain_viewer import brain_worker
         job = svc.simulate_enqueue([dict(code="x")])
         items = JobStore.get(job)["simulation_items"]
         items[0].update(state="submitted", simulation_url=self.item(0)["simulation_url"])
@@ -707,7 +707,7 @@ class Recovery(unittest.TestCase):
         self.post.assert_not_called()
 
     def test_twenty_items_resume_once_each(self):
-        import brain_worker
+        from brain_viewer import brain_worker
         job = svc.simulate_enqueue([dict(code="rank(close)", decay=i) for i in range(20)])
         posts = self.root / "posts"
         def accept(url, json, **kwargs):
@@ -1002,7 +1002,7 @@ class Recovery(unittest.TestCase):
         self.get.assert_not_called()
 
     def test_legacy_pending_isolated(self):
-        import brain_worker
+        from brain_viewer import brain_worker
         bad = self.job(1)
         JobStore.update(bad, status="pending", simulation_items=[self.item(0)])
         good = svc.simulate_enqueue([dict(code="x")])
@@ -1160,7 +1160,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.get.call_count, 2)
 
     def test_malformed_pending_isolated(self):
-        import brain_worker
+        from brain_viewer import brain_worker
         bad = JobStore.create("simulate", ["bad"])
         good = svc.simulate_enqueue([dict(code="x")])
         self.post.side_effect = [self.created()]

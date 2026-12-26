@@ -3,8 +3,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-import cli_services as svc
-from alpha_registry import AlphaRegistry
+from brain_viewer import cli_services as svc
+from brain_viewer.alpha_registry import AlphaRegistry
 
 
 class Cache(unittest.TestCase):
@@ -140,7 +140,7 @@ class Cache(unittest.TestCase):
         import datetime
         import requests
         import time
-        import wq_session
+        from brain_viewer import wq_session
         timing = str(self.root / "timing.mock")
         now = datetime.datetime.now()
         session = requests.Session()

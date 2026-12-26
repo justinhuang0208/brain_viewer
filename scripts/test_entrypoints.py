@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-import brain_cli
-from alpha_registry import get_registry
+from brain_viewer import brain_cli
+from brain_viewer.alpha_registry import get_registry
 from scripts import verify_mcp
 
 

@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - 'server.json'
+      - 'pyproject.toml'
       - '.github/workflows/mcp-release-checks.yml'
       - '**.py'
       - 'README.md'
       - 'operators/**'
       - 'datasets/**'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,13 +21,23 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      BRAIN_VIEWER_HOME: ${{ github.workspace }}/.brain_cli/test-home
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - name: Install CLI and MCP test dependencies
-        run: python -m pip install pandas requests python-dotenv 'mcp==1.30.0' jsonschema
+        run: python -m pip install build uv jsonschema pandas requests python-dotenv 'mcp==1.30.0'
+      - name: Build and audit distributions
+        run: |
+          python -m build
+          python scripts/check_dist.py
+          uv venv "$RUNNER_TEMP/wheeltest" --python "$(command -v python)"
+          uv pip install --python "$RUNNER_TEMP/wheeltest/bin/python" dist/*.whl
+          python scripts/verify_uvx.py
       - name: Validate official MCP registry schema
         run: |
           python - <<'PY'
@@ -46,10 +58,17 @@ jobs:
         run: python -m unittest discover -s scripts -v
       - name: Offline MCP stdio verification
         run: python scripts/verify_mcp.py --report mcp-verification.json
+      - name: Test installed wheel over stdio
+        run: BRAIN_TEST_SERVER="$RUNNER_TEMP/wheeltest/bin/brain-viewer-mcp" python scripts/verify_mcp.py --report wheel-verification.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
       - name: Preserve verification report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mcp-verification
-          path: mcp-verification.json
+          path: "*-verification.json"
           if-no-files-found: ignore
