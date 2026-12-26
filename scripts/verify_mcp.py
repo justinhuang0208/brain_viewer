@@ -238,6 +238,18 @@ async def verify(report, live):
                 await finish(call, service, expected="stopped")
             assert not (await call("worker_status"))["data"]["running"]
             await call("simulations_options", expect_error=True)
+    # No catalogs or credentials from the previous scenario may leak into first run.
+    with tempfile.TemporaryDirectory(prefix="brain-first-run-") as tmp:
+        root = Path(tmp)
+        if not os.environ.get("BRAIN_TEST_SERVER"):
+            shutil.copytree(ROOT / "brain_viewer", root / "brain_viewer")
+            shutil.copyfile(ROOT / "brain_mcp.py", root / "brain_mcp.py")
+        async with connect(root) as client:
+            call = caller(client)
+            assert (await call("auth_status"))["data"]["status"] == "not_logged_in"
+            assert (await call("datasets_list"))["data"] == []
+            assert (await call("operators_search"))["data"] == []
+            assert (await call("simulations_validate", code="rank(volume)"))["data"]["valid"]
         # Exercise external writes against deterministic HTTP responses and inspect persisted results.
         (root / "transport").mkdir()
         shutil.copyfile(ROOT / "scripts/mcp_fixture_http.py", root / "transport/sitecustomize.py")
@@ -286,6 +298,11 @@ async def verify(report, live):
             for name in ("progress", "status"):
                 assert (await call("telegram_notify", report=name))["data"]["status"] == "sent"
             await finish(call, await call("telegram_poll", once=True, poll_timeout=1))
+        async with connect(root) as client:
+            call = caller(client)
+            assert (await call("operators_show", name="rank"))["data"]["name"] == "rank"
+            assert (await call("datasets_show", dataset_id="example"))["data"]["rows"][0]["Field"] == "close"
+            report["first_run"] = "empty home, mock login, refresh, mock simulation and restart passed"
     assert set(tools_used) == set(report["tools"])
     if live:
         async with connect(ROOT) as client:

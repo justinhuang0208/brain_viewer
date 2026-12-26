@@ -6,6 +6,8 @@ Brain Viewer (`brain_viewer`) connects coding agents such as Codex, Claude Code,
 
 The CLI includes 11 command groups, and the MCP server exposes 42 tools for exploring datasets, validating FASTEXPR formulas, running simulations, and analyzing results.
 
+[First use](#first-run-without-an-account) · [Upgrade safely](#local-storage-and-upgrades) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) · [Dependency licenses](THIRD_PARTY.md)
+
 ## Key features
 
 - **Alpha research:** search BRAIN datasets and FASTEXPR operators, generate candidate formulas from templates, and validate simulation settings.
@@ -83,6 +85,36 @@ After the official PyPI release, use `uvx brain-viewer-mcp@0.3.0` or install
 `uv tool install brain-viewer-mcp==0.3.0` for persistent workers. Verify the publisher
 before using a public package. Stop workers before upgrading or clearing uv caches.
 
+### First run without an account
+
+From the preview checkout, install the local package in a new environment. Skip this
+example if you are upgrading an existing installation and follow the next section.
+The build and dependency installation need network access. The checks use an empty
+temporary home and make no BRAIN requests.
+
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python .
+(
+  export BRAIN_VIEWER_HOME="$(mktemp -d)"
+  .venv/bin/brain-viewer auth login-status --json
+  .venv/bin/brain-viewer datasets list --json
+  .venv/bin/brain-viewer operators list --json
+  .venv/bin/brain-viewer simulate validate-params --code 'rank(volume)' --json
+)
+```
+
+Expect `not_logged_in`, two empty lists and `data.valid=true`. Missing catalogs are
+normal on first use. For installed commands use the absolute path to
+`.venv/bin/brain-viewer-mcp` as the stdio command with no arguments. Both installed
+commands use the same home. The temporary setting above ends with the subshell.
+
+Only if the account allows these API calls, follow [BRAIN login](#brain-login) in the
+persistent home. Use `.venv/bin/brain-viewer operators refresh --metadata-only` and
+`.venv/bin/brain-viewer datasets refresh --dataset-id pv1 --universes TOP3000` for
+a small initial check where available. Inspect `.venv/bin/brain-viewer datasets scopes`.
+Stop on access denial. Local validation neither submits a job nor checks API privileges.
+
 ### Local storage and upgrades
 
 The installed commands use `~/.brain-viewer`. The checkout launchers below still default
@@ -94,19 +126,45 @@ The wheel includes no account files, BRAIN catalogs or user templates. Formula v
 works offline. Operator lookup requires a populated cache. After login run
 `brain-viewer operators refresh` and refresh the desired datasets, or reuse the checkout cache.
 
-To copy into an **empty** home, stop all old servers, workers and pollers and finish
-outstanding jobs. Run this **before** the first installed CLI or MCP startup:
+For a standard v0.2 checkout, finish or reconcile pending jobs and stop all servers,
+workers and Telegram pollers. Keep the originals. Allow room for two additional copies
+of private state. From the **old** checkout, run the following once with Git and either
+uv or Python 3.11+. The destination must be empty. The script installs from a new clone,
+creates a private backup next to the new data home and validates a formula offline.
 
 ```bash
-brain-viewer migrate --from /absolute/path/to/trusted/brain_viewer
+(
+  set -eu
+  old="$(pwd -P)"
+  new="$HOME/brain-viewer-preview"
+  git clone --depth 1 --branch codex/brain-viewer-pypi-0.3.0 https://github.com/justinhuang0208/brain_viewer.git "$new"
+  bash "$new/scripts/upgrade_local.sh" "$old"
+)
+```
+
+On PASS, use the printed MCP command with no arguments. Keep the old checkout stopped.
+If the script stops, inspect the message and keep all copies. Do not remove locks or
+overwrite an existing data home. Check custom storage separately.
+
+For a manual migration, use the installed CLI with an **empty** absolute
+`BRAIN_VIEWER_HOME` before the first CLI or MCP startup:
+
+```bash
+brain-viewer migrate --backup --from /absolute/path/to/trusted/brain_viewer
 ```
 
 Migration copies credentials, cookies, pending Persona state, .env, .brain_cli,
-data, datasets, operators, alphas and templates. It leaves originals intact and
+data, datasets, custom_datasets, operators, alphas and templates. It leaves originals intact and
 rejects symlinks, active jobs and nonempty destinations. It updates local job result
 paths. External workspaces, custom database overrides and paths embedded in user files
 remain your responsibility. Only import trusted data because legacy sessions use pickle.
 Do not run two workers against separate copies of the same queue.
+
+The optional `--backup` saves a verified copy of the selected files before rewriting
+job paths. It skips transient CLI locks. Keep the hidden backup metadata with the copy.
+To restore, stop services and run `brain-viewer migrate --from /absolute/path/to/backup`
+with a new, empty `BRAIN_VIEWER_HOME`. Confirm the data before changing clients.
+Backups contain secrets. Protect them as described in [Security](SECURITY.md).
 
 For a fresh account, keep `credentials.json` under the selected home (mode 0600)
 and use `brain-viewer auth login-status --json`. Follow the BRAIN login steps below,
@@ -117,7 +175,7 @@ substituting `brain-viewer` for `python brain_cli.py`. Telegram reads .env from 
 Clone the repository and create a Python 3.11 environment. The following commands run in a macOS or Linux shell.
 
 ```bash
-git clone https://github.com/justinhuang0208/brain_viewer.git
+git clone --branch codex/brain-viewer-pypi-0.3.0 https://github.com/justinhuang0208/brain_viewer.git
 cd brain_viewer
 conda create -n brain python=3.11 pip -y
 conda activate brain

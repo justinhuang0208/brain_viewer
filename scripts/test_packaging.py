@@ -65,11 +65,58 @@ class PackageHome(unittest.TestCase):
     def test_reject_unfinished_jobs(self):
         jobs = self.src / ".brain_cli/jobs"
         jobs.mkdir(parents=True)
-        for status in ("pending", "running", "starting"):
+        for status in ("pending", "running", "starting", "preparing", "login_expired",
+                       "auth_waiting", "needs_reconcile", "queued"):
             (jobs / "job.json").write_text(json.dumps({"status": status}))
             with self.assertRaises(ValueError):
                 copy_home(self.src, self.dst)
             self.assertFalse(any(self.dst.iterdir()))
+
+    def test_catalog_backup_and_restore(self):
+        files = {"datasets/demo_fields_formatted.csv": b"Field,Description\ntoy,Example\n",
+                 "operators/operators.json": b'[{"name":"demo"}]',
+                 "operators/docs/demo.json": b'{"example":"demo(1)"}',
+                 "custom_datasets/user_fields_formatted.csv": b"Field\ncustom\n",
+                 "data/output.csv": b"example\n"}
+        for name, content in files.items():
+            path = self.src / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        dbpath = Path("datasets/datasets.sqlite")
+        with closing(sqlite3.connect(self.src / dbpath)) as db:
+            db.execute("CREATE TABLE toy (n INTEGER)")
+            db.execute("INSERT INTO toy VALUES (7)")
+            db.commit()
+        job = Path(".brain_cli/jobs/result.json")
+        (self.src / job).parent.mkdir(parents=True)
+        (self.src / job).write_text(json.dumps({"status": "done", "result_file": str(self.src / "data/output.csv")}))
+        originals = {p.relative_to(self.src): p.read_bytes() for p in self.src.rglob("*") if p.is_file()}
+        saved = copy_home(self.src, self.dst, backup=True)
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((saved / "credentials.json").stat().st_mode & 0o777, 0o600)
+        for root in (self.src, saved):
+            self.assertEqual(originals, {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
+                                         if p.is_file() and p.name != ".brain-viewer-backup.json"})
+        self.assertEqual(json.loads((self.dst / job).read_text())["result_file"], str(self.dst / "data/output.csv"))
+        (self.dst / "operators/operators.json").write_bytes(b"[]")
+        restored = self.src.parent / "restored"
+        copy_home(saved, restored)
+        self.assertEqual(json.loads((restored / job).read_text())["result_file"], str(restored / "data/output.csv"))
+        for name, content in files.items():
+            self.assertEqual((restored / name).read_bytes(), content)
+        with closing(sqlite3.connect(restored / dbpath)) as db:
+            self.assertEqual(db.execute("SELECT n FROM toy").fetchall(), [(7,)])
+
+    def test_reject_unsafe_backup(self):
+        for name in (".brain_cli/worker.json", "datasets/test.sqlite-wal", "datasets/corrupt.sqlite"):
+            path = self.src / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"not a database")
+            with self.assertRaises((ValueError, sqlite3.DatabaseError)):
+                copy_home(self.src, self.dst, backup=True)
+            self.assertFalse(any(self.dst.iterdir()))
+            self.assertFalse(list(self.src.parent.glob("brain-viewer-backup-*")))
+            path.unlink()
 
     def test_cli_migration(self):
         env = dict(os.environ, BRAIN_VIEWER_HOME=str(self.dst))

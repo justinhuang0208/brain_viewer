@@ -13,6 +13,11 @@ on:
       - '.gitignore'
       - 'operators/**'
       - 'datasets/**'
+      - 'custom_datasets/**'
+      - 'scripts/upgrade_local.sh'
+      - 'THIRD_PARTY.md'
+      - 'CHANGELOG.md'
+      - 'SECURITY.md'
   workflow_dispatch:
   workflow_call:
 
@@ -54,6 +59,21 @@ jobs:
           uv venv "$RUNNER_TEMP/wheeltest" --python "$(command -v python)"
           uv pip install --python "$RUNNER_TEMP/wheeltest/bin/python" dist/*.whl
           python scripts/verify_uvx.py
+      - name: Audit installed runtime licenses
+        run: |
+          "$RUNNER_TEMP/wheeltest/bin/python" scripts/check_licenses.py > runtime-licenses.md
+          cat runtime-licenses.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Rehearse a local upgrade with fictional data
+        run: |
+          demo="$(mktemp -d)"
+          mkdir -p "$demo/old checkout/datasets" "$demo/home" "$demo/new"
+          touch "$demo/old checkout/brain_cli.py" "$demo/old checkout/brain_mcp.py"
+          printf 'Field,Description\ntoy,Counter\n' > "$demo/old checkout/datasets/toy_fields_formatted.csv"
+          git archive HEAD | tar -x -C "$demo/new"
+          cd "$demo/new"
+          env -u BRAIN_VIEWER_HOME HOME="$demo/home" bash scripts/upgrade_local.sh "$demo/old checkout"
+          cmp "$demo/old checkout/datasets/toy_fields_formatted.csv" "$demo/home/.brain-viewer/datasets/toy_fields_formatted.csv"
+          cmp "$demo/old checkout/datasets/toy_fields_formatted.csv" "$demo/home"/brain-viewer-backup-*/datasets/toy_fields_formatted.csv
       - name: Validate official MCP registry schema
         run: |
           python - <<'PY'
