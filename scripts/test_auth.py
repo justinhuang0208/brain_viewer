@@ -11,16 +11,16 @@ from unittest.mock import patch
 
 import requests
 
-import brain_cli
-import cli_services as svc
-import wq_session as wq
+from brain_viewer import brain_cli
+from brain_viewer import cli_services as svc
+from brain_viewer import wq_session as wq
 
 
 class Authentication(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
-            import brain_mcp
+            from brain_viewer import brain_mcp
         cls.mcp = brain_mcp
 
     def setUp(self):

@@ -10,12 +10,12 @@ import tempfile
 import threading
 from uuid import uuid4
 
-ROOT = Path(__file__).resolve().parent
+from .paths import CODE_ROOT, HOME as ROOT
 RUNS = ROOT / ".brain_cli" / "mcp_runs"
 
 
 def cli_command(args):
-    return [sys.executable, str(ROOT / "brain_cli.py"), "--json", *args]
+    return [sys.executable, "-m", "brain_viewer.brain_cli", "--json", *args]
 
 
 def decode_result(output, returncode, diagnostic=""):
@@ -52,7 +52,7 @@ def start(args):
         json.dump(args, request)
         request.seek(0)
         try:
-            child = subprocess.Popen([sys.executable, __file__, directory.name], cwd=ROOT,
+            child = subprocess.Popen([sys.executable, "-m", "brain_viewer.brain_mcp_runs", directory.name], cwd=CODE_ROOT,
                                      stdin=request, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as exc:
@@ -86,11 +86,11 @@ def execute(directory, args):
             except sqlite3.OperationalError:
                 raise ValueError("This job is already being run. Use simulations_inspect.") from None
         if daemon:
-            from brain_worker import worker_status
+            from .brain_worker import worker_status
             if worker_status()["running"]:
                 raise ValueError("The Brain worker is already running and owns Telegram polling.")
         with (directory / "output.json").open("w") as out, (directory / "stderr.log").open("w") as err:
-            with subprocess.Popen(cli_command(args), cwd=ROOT, stdin=subprocess.DEVNULL,
+            with subprocess.Popen(cli_command(args), cwd=CODE_ROOT, stdin=subprocess.DEVNULL,
                                   stdout=out, stderr=err) as child:
                 while True:
                     try:

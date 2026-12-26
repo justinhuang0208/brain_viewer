@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import brain_cli
-import cli_services as svc
-from cli_services import JobStore
+from brain_viewer import brain_cli
+from brain_viewer import cli_services as svc
+from brain_viewer.cli_services import JobStore
 
 
 class JobCommands(unittest.TestCase):

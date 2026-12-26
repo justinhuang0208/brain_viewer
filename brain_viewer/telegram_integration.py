@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import requests
-from job_files import atomic_text
+from .job_files import atomic_text
 from dotenv import load_dotenv, set_key
 
-from wq_session import (
+from .wq_session import (
     BRAIN_API_BASE,
     authenticate_with_brain,
     build_session_from_credentials,
@@ -25,8 +25,8 @@ from wq_session import (
     save_pending_persona_session,
 )
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-STATE_DIR = os.path.join(SCRIPT_DIR, ".brain_cli", "telegram")
+from .paths import HOME
+STATE_DIR = os.path.join(HOME, ".brain_cli", "telegram")
 OFFSET_FILE = os.path.join(STATE_DIR, "offset.txt")
 NOTIFICATION_STATE_FILE = os.path.join(STATE_DIR, "notification_state.json")
 DEFAULT_POLL_TIMEOUT = 60
@@ -77,7 +77,7 @@ def _load_config() -> Tuple[str, str]:
 
 
 def _load_token() -> str:
-    load_dotenv()
+    load_dotenv(HOME / ".env")
     token = os.getenv("TELEGRAM_BOT_API_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         raise TelegramConfigError("Missing TELEGRAM_BOT_API_TOKEN (or TELEGRAM_BOT_TOKEN) in environment.")
@@ -232,7 +232,7 @@ def _format_duration(delta: _dt.timedelta) -> str:
 
 
 def _format_seconds(value: Any) -> str:
-    import cli_services as svc
+    from . import cli_services as svc
 
     try:
         return svc._format_seconds(float(value))
@@ -289,7 +289,7 @@ def _session_status(credentials_path: str) -> dict:
 
 
 def build_status_message(credentials_path: str) -> str:
-    import cli_services as svc
+    from . import cli_services as svc
 
     session_info = _session_status(credentials_path)
     dataset_count = len(svc.datasets_list())
@@ -526,7 +526,7 @@ def _format_running_job_progress(job: dict, *, max_items: int = 5,
 
 
 def build_simulation_progress_message(job_id: Optional[str] = None) -> str:
-    import cli_services as svc
+    from . import cli_services as svc
 
     if job_id:
         job = svc.simulate_status(job_id)
@@ -578,9 +578,9 @@ def _extract_chat_from_update(update: dict) -> Optional[dict]:
 
 
 def set_telegram_chat_id(chat_id: str, env_path: Optional[str] = None) -> dict:
-    target = env_path or os.path.join(SCRIPT_DIR, ".env")
+    target = env_path or os.path.join(HOME, ".env")
     if not os.path.exists(target):
-        with open(target, "a", encoding="utf-8"):
+        with open(target, "a", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)):
             pass
     set_key(target, "TELEGRAM_CHAT_ID", str(chat_id))
     return {"status": "updated", "env_path": target, "chat_id": str(chat_id)}

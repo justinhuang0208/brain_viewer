@@ -7,14 +7,14 @@ from typing import Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import requests
-from job_files import atomic_text
+from .job_files import atomic_text
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_CREDENTIALS_PATH = os.path.join(SCRIPT_DIR, "credentials.json")
-SESSION_FILE = os.path.join(SCRIPT_DIR, "session.pkl")
-LOGIN_TIME_FILE = os.path.join(SCRIPT_DIR, "login_time.pkl")
-PENDING_SESSION_FILE = os.path.join(SCRIPT_DIR, "pending_session.pkl")
-PENDING_PERSONA_FILE = os.path.join(SCRIPT_DIR, "pending_persona.json")
+from .paths import HOME
+DEFAULT_CREDENTIALS_PATH = os.path.join(HOME, "credentials.json")
+SESSION_FILE = os.path.join(HOME, "session.pkl")
+LOGIN_TIME_FILE = os.path.join(HOME, "login_time.pkl")
+PENDING_SESSION_FILE = os.path.join(HOME, "pending_session.pkl")
+PENDING_PERSONA_FILE = os.path.join(HOME, "pending_persona.json")
 BRAIN_API_BASE = "https://api.worldquantbrain.com"
 
 
@@ -154,9 +154,15 @@ def save_pending_persona_session(session: requests.Session, persona_url: str,
     return True
 
 
+class _CookieReader(pickle.Unpickler):
+    """Saved cookies are plain string pairs and never need Python globals."""
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError("Unexpected object in session cookies.")
+
+
 def _read_cookies(path):
     with open(path, "rb") as fh:
-        data = pickle.load(fh)
+        data = _CookieReader(fh).load()
     if not isinstance(data, dict) or not all(
         isinstance(name, str) and name and isinstance(value, str) for name, value in data.items()
     ):

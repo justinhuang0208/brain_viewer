@@ -1,9 +1,9 @@
 import unittest
 from unittest.mock import Mock, patch
 
-import brain_worker as worker
-import telegram_integration as tg
-import wq_session
+from brain_viewer import brain_worker as worker
+from brain_viewer import telegram_integration as tg
+from brain_viewer import wq_session
 
 
 class WorkerQueue(unittest.TestCase):
@@ -39,7 +39,7 @@ class Polling(unittest.TestCase):
         import tempfile
         from contextlib import chdir
         with tempfile.TemporaryDirectory(dir=".") as tmp, chdir(tmp):
-            import brain_mcp
+            from brain_viewer import brain_mcp
         cls.mcp = brain_mcp
 
     def test_failed_handler_does_not_ack_or_duplicate_later_update(self):

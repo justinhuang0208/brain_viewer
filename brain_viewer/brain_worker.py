@@ -14,11 +14,13 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Optional
 
-from job_files import atomic_text, lease
-import cli_services as svc
-import telegram_integration as tg
+from .job_files import atomic_text, lease
+from . import cli_services as svc
+from . import telegram_integration as tg
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+from .paths import CODE_ROOT
+
+SCRIPT_DIR = str(CODE_ROOT)
 WORKER_STATE_FILE = os.path.join(svc.CLI_STATE_DIR, "worker.json")
 DEFAULT_POLL_INTERVAL = 3
 SCAN_SUMMARY_INTERVAL_SECONDS = 30
@@ -257,7 +259,7 @@ def ensure_background_worker_running(credentials_path: str = svc.CREDS_PATH,
         if status["running"]:
             return status
         child = subprocess.Popen(
-            [sys.executable, os.path.join(SCRIPT_DIR, "brain_cli.py"),
+            [sys.executable, "-m", "brain_viewer.brain_cli",
              "--credentials", credentials_path, "worker", "run", "--poll-interval", str(poll_interval)],
             cwd=SCRIPT_DIR,
             stdin=subprocess.DEVNULL,

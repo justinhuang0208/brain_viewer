@@ -20,3 +20,9 @@ tasks/
 brain_api_docs.md
 AGENTS.md
 tests/
+
+dist/
+build/
+*.egg-info/
+.venv/
+*.sqlite*

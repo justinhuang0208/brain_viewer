@@ -1,6 +1,6 @@
 import unittest
 
-import cli_services as svc
+from brain_viewer import cli_services as svc
 
 
 class FormulaGeneration(unittest.TestCase):

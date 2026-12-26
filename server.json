@@ -8,5 +8,15 @@
     "source": "github"
   },
   "websiteUrl": "https://github.com/justinhuang0208/brain_viewer#connect-an-mcp-client",
-  "version": "0.2.0"
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "brain-viewer-mcp",
+      "version": "0.3.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
 }
