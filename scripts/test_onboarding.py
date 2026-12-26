@@ -134,6 +134,76 @@ class Onboarding(unittest.TestCase):
         self.cli("doctor", "--live", ok=False)
         self.assertTrue((self.home / "session.pkl").exists())
 
+    def test_live_and_seed_use_environment_without_netrc(self):
+        self.session()
+        proxy = "http://proxy.invalid:8080"
+        ca = str(self.root / "PRIVATE_FIXTURE.pem")
+        env = {"HTTPS_PROXY": proxy, "https_proxy": proxy, "NO_PROXY": "", "no_proxy": "",
+               "REQUESTS_CA_BUNDLE": ca, "CURL_CA_BUNDLE": "unused.pem"}
+        options, ops, fields = requests.Response(), requests.Response(), requests.Response()
+        for response in (options, ops, fields):
+            response.status_code = 200
+        options._content = b'{"actions":{"POST":{}}}'
+        ops._content = b'[{"name":"example"}]'
+        fields._content = b'{"count":1,"results":[{"id":"toy","type":"MATRIX"}]}'
+        self.send.side_effect = [options, ops, fields]
+        with patch.dict(os.environ, env), patch("requests.sessions.get_netrc_auth",
+                                                return_value=("me", "PRIVATE_FIXTURE")) as netrc:
+            self.assertEqual(self.cli("doctor", "--live")["data"]["api"], "accessible")
+            self.cli("init", "--refresh", "--dataset-id", "toy")
+            netrc.assert_not_called()
+        self.assertEqual(self.send.call_count, 3)
+        for call in self.send.call_args_list:
+            _, request = call.args
+            self.assertIn("token=PRIVATE_FIXTURE", request.headers["Cookie"])
+            self.assertNotIn("Authorization", request.headers)
+            self.assertEqual(call.kwargs["proxies"]["https"], proxy)
+            self.assertEqual(call.kwargs["verify"], ca)
+            self.assertFalse(call.kwargs["allow_redirects"])
+
+    def test_no_proxy_and_ca_fallback(self):
+        self.session()
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"actions":{"POST":{}}}'
+        self.send.side_effect = None
+        self.send.return_value = response
+        env = {"HTTPS_PROXY": "http://proxy.invalid:8080", "NO_PROXY": "api.worldquantbrain.com",
+               "no_proxy": "api.worldquantbrain.com", "REQUESTS_CA_BUNDLE": "",
+               "CURL_CA_BUNDLE": "example.pem"}
+        with patch.dict(os.environ, env):
+            self.cli("doctor", "--live")
+            self.assertFalse(self.send.call_args.kwargs["proxies"])
+            self.assertEqual(self.send.call_args.kwargs["verify"], "example.pem")
+            os.environ["CURL_CA_BUNDLE"] = ""
+            self.cli("doctor", "--live")
+            self.assertIs(self.send.call_args.kwargs["verify"], True)
+
+    def test_transport_errors_do_not_leak_details_or_change_state(self):
+        self.session()
+        cookies = (self.home / "session.pkl").read_bytes()
+        for exc, state in ((requests.exceptions.SSLError, "tls_error"),
+                           (requests.exceptions.ProxyError, "proxy_error"),
+                           (requests.ConnectTimeout, "timeout"),
+                           (requests.ConnectionError, "network_error")):
+            with self.subTest(state=state):
+                self.send.side_effect = exc("https://user:PRIVATE_FIXTURE@proxy.invalid")
+                report = self.cli("doctor", "--live", ok=False)
+                self.assertEqual(report["data"]["api"], state)
+                seed = self.cli("init", "--refresh", ok=False)
+                self.assertIn(state, seed["errors"][0]["message"])
+        self.assertEqual((self.home / "session.pkl").read_bytes(), cookies)
+        self.assertFalse((self.home / "operators/operators.json").exists())
+        self.assertFalse((self.home / "datasets/datasets.sqlite").exists())
+
+    def test_bad_ca_bundle_never_disables_verification(self):
+        self.session()
+        with patch.dict(os.environ, REQUESTS_CA_BUNDLE=str(self.root / "PRIVATE_FIXTURE.pem")):
+            self.send.side_effect = OSError("invalid CA path PRIVATE_FIXTURE")
+            self.assertEqual(self.cli("doctor", "--live", ok=False)["data"]["api"], "ca_bundle_error")
+            self.assertIn("ca_bundle_error", self.cli("init", "--refresh", ok=False)["errors"][0]["message"])
+        self.assertEqual(self.send.call_count, 2)
+
     def test_corrupt_cookie_data(self):
         self.session()
         (self.home / "session.pkl").write_bytes(pickle.dumps(Path("PRIVATE_FIXTURE")))

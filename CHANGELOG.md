@@ -10,6 +10,10 @@ Pulling into an old checkout can delete previously tracked catalogs.
 
 ### Changes
 
+- Honor proxy and CA bundle settings for `doctor --live` and `init --refresh` while
+  keeping cookie-only authentication. Distinguish TLS, proxy and connectivity
+  failures from HTTP access denials without printing private connection details.
+
 - Add guided `brain-viewer init` with offline setup and optional login and catalog seeding.
 - Add `brain-viewer doctor` for local configuration, data and stdio checks. Opt in to
   a saved-session check with `--live`. Both commands support noninteractive JSON output.

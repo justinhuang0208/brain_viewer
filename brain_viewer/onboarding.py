@@ -96,6 +96,12 @@ def login(home, interactive):
             raise SetupError("Login failed. Check your credentials and account access.")
 
 
+def _cookies_only(request):
+    # An explicit auth handler stops Requests from looking up .netrc credentials.
+    request.headers.pop("Authorization", None)
+    return request
+
+
 def saved_session(home):
     if not (home / "session.pkl").is_file():
         raise SetupError("No saved session. Run brain-viewer auth login.")
@@ -109,8 +115,40 @@ def saved_session(home):
     # Cookie-only requests. Never fall back to password auth or follow redirects.
     session = BrainSession()
     session.cookies.update(cookies)
-    session.trust_env = False
+    # Keep the same environment proxy and CA settings as the regular BRAIN client.
+    session.auth = _cookies_only
     return session
+
+
+def _request_failure(exc):
+    """Return only a stable category. Exceptions may contain proxy secrets or paths."""
+    from requests import exceptions as http
+    if isinstance(exc, http.SSLError):
+        return "tls_error"
+    if isinstance(exc, (http.ProxyError, http.InvalidProxyURL)):
+        return "proxy_error"
+    if isinstance(exc, http.Timeout):
+        return "timeout"
+    if isinstance(exc, http.ConnectionError):
+        return "network_error"
+    if isinstance(exc, OSError) and not isinstance(exc, http.RequestException):
+        bundle = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE")
+        if bundle and not os.access(bundle, os.R_OK):
+            return "ca_bundle_error"
+    return "request_failed"
+
+
+_API_HINTS = {
+    "tls_error": "Check the trusted CA bundle and proxy certificate chain.",
+    "ca_bundle_error": "Check the configured CA bundle location and read permissions.",
+    "proxy_error": "Check HTTPS_PROXY and NO_PROXY.",
+    "timeout": "The API request timed out. Check network connectivity.",
+    "network_error": "Check DNS and network connectivity.",
+    "expired": "Sign in again with brain-viewer auth login.",
+    "denied": "Check API permissions for this account.",
+    "rate_limited": "Wait for the rate limit to reset.",
+    "no_usable_session": "Check the saved session or use brain-viewer auth login.",
+}
 
 
 def http_state(response):
@@ -125,7 +163,11 @@ class CatalogReader:
         self.failure = None
 
     def get(self, url, **kwargs):
-        response = self.session.get(url, allow_redirects=False, **kwargs)
+        try:
+            response = self.session.get(url, allow_redirects=False, **kwargs)
+        except OSError as exc:
+            self.failure = _request_failure(exc)
+            raise SetupError("Catalog request failed.") from None
         if response.status_code != 200:
             self.failure = http_state(response)
             raise SetupError("Catalog request failed.")
@@ -300,10 +342,13 @@ def diagnose(home, live, warnings, errors):
                         result["api"] = "unexpected_response"
         except SetupError:
             result["api"] = "no_usable_session"
+        except OSError as exc:
+            result["api"] = _request_failure(exc)
         except Exception:
             result["api"] = "request_failed"
         if result["api"] != "accessible":
-            errors.append("Cannot verify OPTIONS /simulations. Check the session, network and account access.")
+            hint = _API_HINTS.get(result["api"], "Check the network and API response.")
+            errors.append(f"Cannot verify OPTIONS /simulations ({result['api']}). {hint}")
     return result
 
 

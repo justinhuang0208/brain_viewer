@@ -134,6 +134,21 @@ Check `expired`, `denied` and `rate_limited` separately. A successful probe does
 guarantee data entitlements, submission privileges or quota. The stdio check exercises
 the current Python environment independently of your client's configuration.
 
+#### Proxies and trusted certificates
+
+The CLI and MCP server inherit network settings from their launching process.
+For `doctor --live` and `init --refresh`, configure `HTTPS_PROXY` and `NO_PROXY`
+in that environment if required. Set `REQUESTS_CA_BUNDLE` to a trusted CA bundle
+when your environment uses a private CA. Requests falls back to `CURL_CA_BUNDLE`
+and then its default trust store. Keep certificate verification enabled. These
+saved-session requests use BRAIN cookies without loading account credentials
+from `.netrc` or following redirects.
+
+A `proxy_error`, `network_error` or `timeout` indicates a transport problem.
+For `ca_bundle_error`, check file location and access. For `tls_error`, check
+the certificate chain and hostname. Neither error establishes whether the
+account has API permission. Diagnostics omit proxy URLs and raw exceptions.
+
 ### First run without an account
 
 From the preview checkout, install the local package in a new environment. Skip this
