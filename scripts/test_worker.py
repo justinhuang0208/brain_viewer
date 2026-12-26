@@ -27,12 +27,49 @@ class Polling(unittest.TestCase):
         runner._handle_message = Mock(side_effect=[ValueError(), None, None])
         runner._save_offset = Mock()
         stop = Mock()
-        stop.is_set.side_effect = [False, False, True]
+        stop.is_set.side_effect = [False, False, False, True]
         with self.assertLogs(level="ERROR"):
             runner.run(stop=stop)
         self.assertEqual([c.args[0] for c in runner._handle_message.call_args_list], [1, 2, 1])
         self.assertEqual([c.args[0] for c in runner._save_offset.call_args_list], [2, 3])
         self.assertEqual([c.args[0] for c in runner._get_updates.call_args_list], [1, 1])
+
+    def test_second_poller_stands_by_until_lock_released(self):
+        import fcntl
+        import os
+        import threading
+        runner = object.__new__(tg.TelegramBotRunner)
+        runner._load_offset = Mock(return_value=0)
+        polled = threading.Event()
+        runner._get_updates = Mock(side_effect=lambda offset: polled.set() or [])
+        stop = threading.Event()
+        holder = open(os.path.join(tg.STATE_DIR, "polling.lock"), "a+")
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        thread = threading.Thread(target=runner.run, kwargs=dict(stop=stop))
+        thread.start()
+        try:
+            self.assertFalse(polled.wait(0.5))
+            fcntl.flock(holder, fcntl.LOCK_UN)
+            holder.close()
+            self.assertTrue(polled.wait(10))
+        finally:
+            stop.set()
+            thread.join(timeout=10)
+            if not holder.closed:
+                holder.close()
+        self.assertFalse(thread.is_alive())
+
+    def test_update_already_acked_by_other_poller_is_skipped(self):
+        runner = object.__new__(tg.TelegramBotRunner)
+        # First load is our stale in-memory offset; the recheck sees the
+        # other poller already acknowledged update 5.
+        runner._load_offset = Mock(side_effect=[5, 6])
+        runner._get_updates = Mock(return_value=[dict(update_id=5, message="/refresh")])
+        runner._handle_message = Mock()
+        runner._save_offset = Mock()
+        runner.run(once=True)
+        runner._handle_message.assert_not_called()
+        runner._save_offset.assert_not_called()
 
     def test_health_and_restart(self):
         service = worker.BrainWorker()
@@ -57,7 +94,7 @@ class Polling(unittest.TestCase):
         runner._save_offset = Mock(side_effect=[OSError(), None])
         runner._handle_callback = Mock()
         stop = Mock()
-        stop.is_set.side_effect = [False, False, True]
+        stop.is_set.side_effect = [False, False, False, True]
         with self.assertLogs(level="ERROR"):
             runner.run(stop=stop)
         self.assertEqual(runner._save_offset.call_count, 2)
@@ -112,7 +149,7 @@ class Polling(unittest.TestCase):
         runner._handle_message = Mock(side_effect=handle)
         runner._save_offset = Mock()
         stop = Mock()
-        stop.is_set.side_effect = [False]*4 + [True]
+        stop.is_set.side_effect = [False]*5 + [True]
         with tempfile.TemporaryDirectory(dir=".") as tmp, patch.object(tg, "STATE_DIR", tmp), self.assertLogs(level="ERROR"):
             runner.run(stop=stop)
             self.assertEqual([c.args[0] for c in runner._save_offset.call_args_list], [2, 3, 4])
@@ -126,7 +163,7 @@ class Polling(unittest.TestCase):
         runner._load_offset = Mock(return_value=0)
         runner._get_updates = Mock(side_effect=ConnectionError("private"))
         stop = Mock()
-        stop.is_set.side_effect = [False]*4 + [True]
+        stop.is_set.side_effect = [False]*5 + [True]
         with self.assertLogs(level="ERROR"), self.assertRaises(ConnectionError):
             runner.run(stop=stop, health=Mock())
         self.assertEqual(runner._get_updates.call_count, 3)

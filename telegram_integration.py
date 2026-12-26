@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import fcntl
 import json
 import logging
 import os
@@ -854,7 +855,53 @@ class TelegramBotRunner:
                           uid, attempts, record["error"])
         retry.unlink(missing_ok=True)
 
+    def _acquire_polling_lock(self, stop=None, once: bool = False):
+        """Only one process may getUpdates for a bot token.
+
+        The worker's internal telegram thread and a standalone
+        ``telegram run`` process used to poll concurrently: Telegram
+        delivered the same update to both (409 conflicts in between),
+        so one /refresh produced two Persona inquiries.  Whoever holds
+        this flock polls; the other stands by and takes over if the
+        holder exits.
+        """
+        if stop is not None and stop.is_set():
+            return None
+        _ensure_state_dir()
+        lock_file = open(os.path.join(STATE_DIR, "polling.lock"), "a+")
+        announced = False
+        try:
+            while True:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return lock_file
+                except BlockingIOError:
+                    if once:
+                        lock_file.close()
+                        return None
+                    if not announced:
+                        logging.info("Another Telegram poller is active; standing by.")
+                        announced = True
+                if stop is not None:
+                    if stop.wait(5):
+                        lock_file.close()
+                        return None
+                else:
+                    time.sleep(5)
+        except BaseException:
+            lock_file.close()
+            raise
+
     def run(self, once: bool = False, *, health=None, stop=None):
+        lock_file = self._acquire_polling_lock(stop, once=once)
+        if lock_file is None:
+            return
+        try:
+            self._run_locked(once=once, health=health, stop=stop)
+        finally:
+            lock_file.close()  # closing releases the flock
+
+    def _run_locked(self, once: bool = False, *, health=None, stop=None):
         offset = self._load_offset()
         handled = set()
         consecutive_failures = 0
@@ -870,6 +917,16 @@ class TelegramBotRunner:
                         if type(uid) is not int:
                             raise ValueError("Invalid Telegram update ID")
                         if offset is not None and uid < offset:
+                            continue
+                        # A poller running older code (no flock) may have
+                        # already handled this update and saved the offset
+                        # while our getUpdates was in flight.
+                        try:
+                            saved_offset = self._load_offset()
+                        except (OSError, ValueError):
+                            saved_offset = None
+                        if saved_offset is not None and uid < saved_offset:
+                            offset = saved_offset
                             continue
                         if uid not in handled:
                             self._dispatch_update(uid, update)
