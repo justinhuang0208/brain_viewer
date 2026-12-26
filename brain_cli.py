@@ -203,28 +203,21 @@ def cmd_auth(args):
 
     if sub == "login-status":
         result = svc.auth_login_status(args.credentials)
-        _out(result, args.json)
-
-    elif sub == "login":
-        print("Attempting login…", file=sys.stderr)
+    elif sub in ("login", "persona-complete"):
+        print("Attempting login…" if sub == "login" else "Attempting authentication and persona polling…",
+              file=sys.stderr)
         result = svc.auth_complete_from_credentials(
             credentials_path=args.credentials,
             poll_interval=getattr(args, "poll_interval", 5),
             progress_cb=_progress,
         )
-        _out({k: v for k, v in result.items() if k != "session"}, args.json)
-
-    elif sub == "persona-complete":
-        print("Attempting authentication and persona polling…", file=sys.stderr)
-        result = svc.auth_complete_from_credentials(
-            credentials_path=args.credentials,
-            poll_interval=getattr(args, "poll_interval", 5),
-            progress_cb=_progress,
-        )
-        _out({k: v for k, v in result.items() if k != "session"}, args.json)
-
     else:
         _err(f"Unknown auth sub-command: {sub}")
+
+    data = {k: v for k, v in result.items() if k != "session"}
+    if data["status"] == "failed":
+        data["status"] = "error"
+    _out(data, args.json)
 
 
 # ---------------------------------------------------------------------------
@@ -527,7 +520,7 @@ def _explicit_sim_param_overrides(args) -> dict:
 
 
 def _apply_sim_param_overrides(params: list, overrides: dict) -> list:
-    if not overrides:
+    if not overrides or not isinstance(params, list):
         return params
     result = []
     for item in params:
@@ -673,6 +666,8 @@ def _enqueue_submission(args, params, **options):
     try:
         return svc.simulate_enqueue(params, credentials_path=args.credentials,
                                     request_id=args.request_id, **options)
+    except svc.InvalidSimulationParams as exc:
+        _validation_err(exc.report, args.json)
     except ValueError as exc:
         _err(str(exc))
 
@@ -683,9 +678,6 @@ def cmd_simulate(args):
     if sub == "enqueue":
         params = _load_params_from_arg(args)
         meta = _load_meta_file(getattr(args, "meta_file", None))
-        validation = svc.validate_simulation_params_payload(params, meta)
-        if not validation.get("valid"):
-            _validation_err(validation, args.json)
         experiment = svc.simulation_experiment_manifest(
             concept=getattr(args, "concept", None),
             branch=getattr(args, "branch", None),
@@ -989,9 +981,7 @@ def cmd_backtest(args):
             _table(rows[:25], ["composite_score", "passed", "sharpe", "fitness", "code"])
 
     elif sub == "export":
-        output = getattr(args, "output", args.file.replace(".csv", "_export.csv"))
-        fmt    = getattr(args, "format", "csv")
-        result = svc.backtest_export(args.file, output, format=fmt, data_dir=args.data_dir)
+        result = svc.backtest_export(args.file, args.output, format=args.format, data_dir=args.data_dir)
         _out(result, args.json)
 
     else:
@@ -1042,8 +1032,8 @@ def cmd_evolution(args):
             top_k        = getattr(args, "top_k", 20),
             data_dir     = args.data_dir,
         )
-        if args.json:
-            _out(result, True)
+        if args.json or _service_error(result):
+            _out(result, args.json)
         else:
             print(f"Matched {result.get('matched')} backtest rows to {result.get('seeds')} seeds.")
             print(f"Results ({len(result.get('results', []))} candidates):")
@@ -1064,14 +1054,7 @@ def cmd_evolution(args):
             diversity_weight  = getattr(args, "diversity_weight", 0.7),
             top_k             = getattr(args, "top_k", 20),
             credentials_path  = args.credentials,
-            sim_params        = {
-                "decay": getattr(args, "decay", 4),
-                "delay": getattr(args, "delay", 1),
-                "neutralization": getattr(args, "neutralization", "SUBINDUSTRY"),
-                "region": getattr(args, "region", "USA"),
-                "truncation": getattr(args, "truncation", 0.08),
-                "universe": getattr(args, "universe", "TOP3000"),
-            },
+            sim_params        = _explicit_sim_param_overrides(args),
             progress_cb       = _progress,
         )
         _out(summary, args.json)
@@ -1096,6 +1079,9 @@ def cmd_evolution(args):
             job     = data.get("job", {})
             results = data.get("results", [])
             print(f"Job {job.get('id')}  status={job.get('status')}")
+            if isinstance(results, dict):
+                print(f"Rounds completed: {results.get('rounds_completed', 0)}")
+                results = results.get("final_results", [])
             print(f"\n{len(results)} evolved candidates:")
             for r in results[:20]:
                 print(f"  score={r.get('score', 0):.4f}  candidate={r.get('candidate')}")
@@ -1122,14 +1108,15 @@ def cmd_telegram(args):
     if sub == "run":
         _configure_foreground_logging(getattr(args, "log_level", "INFO"))
         try:
-            runner = tg.TelegramBotRunner(
-                credentials_path=args.credentials,
-                poll_timeout=getattr(args, "poll_timeout", tg.DEFAULT_POLL_TIMEOUT),
-            )
-        except tg.TelegramConfigError as exc:
+            with worker.polling_lease():
+                runner = tg.TelegramBotRunner(
+                    credentials_path=args.credentials,
+                    poll_timeout=getattr(args, "poll_timeout", tg.DEFAULT_POLL_TIMEOUT),
+                )
+                print("Starting Telegram bot polling…", file=sys.stderr)
+                runner.run(once=getattr(args, "once", False))
+        except (tg.TelegramConfigError, worker.PollerBusyError) as exc:
             _err(str(exc))
-        print("Starting Telegram bot polling…", file=sys.stderr)
-        runner.run(once=getattr(args, "once", False))
 
     elif sub == "status":
         try:
@@ -1175,7 +1162,10 @@ def cmd_worker(args):
             credentials_path=args.credentials,
             poll_interval=getattr(args, "poll_interval", worker.DEFAULT_POLL_INTERVAL),
         )
-        runner.run_forever()
+        try:
+            runner.run_forever()
+        except worker.PollerBusyError as exc:
+            _err(str(exc))
 
     elif sub == "status":
         _out(worker.worker_status(), args.json)
@@ -1541,7 +1531,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bt_exp = bt_sub.add_parser("export", help="Export backtest data to file.")
     p_bt_exp.add_argument("file")
-    p_bt_exp.add_argument("--output", default=None)
+    p_bt_exp.add_argument("--output", required=True, help="Destination file for the exported rows.")
     p_bt_exp.add_argument("--format", choices=["csv", "json"], default="csv")
 
     # ── evolution ────────────────────────────────────────────────────────────

@@ -1,6 +1,7 @@
 """Repeatable stdio workflow checks. Local writes use a disposable project copy with no real credentials."""
 import argparse
 import asyncio
+import csv
 from collections import Counter
 from contextlib import asynccontextmanager
 import json
@@ -23,6 +24,7 @@ async def connect(root, *, live_cache=False):
     env = dict(os.environ)
     env.pop("BRAIN_MCP_WORKSPACE", None)
     if root != ROOT:
+        env["BRAIN_ALPHA_REGISTRY_PATH"] = str(root.resolve() / ".brain_cli" / "alphas.sqlite")
         if (root / "transport/sitecustomize.py").is_file():
             env["PYTHONPATH"] = str(root / "transport")
         for key in list(env):
@@ -70,10 +72,18 @@ async def verify(report, live):
         (root / "datasets").mkdir()
         (root / "data").mkdir()
         shutil.copyfile(ROOT / "datasets/analyst10_fields_formatted.csv", root / "datasets/analyst10_fields_formatted.csv")
+        (root / "datasets/scoped_fields_formatted.csv").write_text(
+            "Field,Region,Delay,Universe\nclose,USA,0,TOP500\nopen,ASI,1,TOP100\n")
         csv_data = ("code,passed,sharpe,fitness,turnover,universe,neutralization\n"
                     "rank(volume),PASS,1.8,1.2,0.1,TOP3000,SUBINDUSTRY\n"
                     "rank(close),FAIL,0.3,0.2,0.2,TOP3000,SUBINDUSTRY\n")
         (root / "data/example.csv").write_text(csv_data)
+        multiline = "a = ts_mean(close, 5);\nrank(a)"
+        with (root / "data/ties.csv").open("w", encoding="utf-8-sig", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["code", "sharpe"])
+            writer.writerow([multiline, 2])
+            writer.writerows((f"x{i}", 2 if i % 4 == 0 else 1) for i in range(1, 20))
         async with connect(root) as client:
             call = caller(client)
             tools = (await client.list_tools()).tools
@@ -110,9 +120,14 @@ async def verify(report, live):
             assert (await call("datasets_scopes"))["cache_backend"] == "legacy_csv"
             exported = (await call("datasets_export_fields", dataset_id="analyst10", output="fields.csv"))["data"]
             assert Path(exported["output"]).is_file()
+            scope = dict(dataset_id="scoped", region="USA", delay=0)
+            scoped = (await call("datasets_show", **scope))["data"]["rows"]
+            assert [row["Field"] for row in scoped] == ["close"]
+            assert (await call("datasets_export_fields", **scope, output="scoped.csv"))["data"]["rows"] == 1
             await call("operators_search", limit=101, expect_error=True)
             assert (await call("operators_search", query="ts_rank"))["data"]
             assert (await call("operators_show", name="ts_rank"))["data"]["name"] == "ts_rank"
+            await call("templates_save", name="[Default] Basic rank", code="x", expect_error=True)
             await call("templates_save", name="verify", code="rank({field})")
             assert (await call("templates_list"))["total"] > 0
             assert (await call("templates_show", name="verify"))["data"]["placeholders"] == ["field"]
@@ -122,6 +137,9 @@ async def verify(report, live):
             await call("generate_preview", template_name="verify", pools={}, expect_error=True)
             params = (await call("generate_file", **recipe))["data"]["output"]
             assert (await call("simulations_validate", params_file=params))["data"]["valid"]
+            assert not (await call("simulations_validate", params=[]))["data"]["valid"]
+            await call("simulations_submit", mode="enqueue", params=[{"code": "x", "neutralization": None}],
+                       expect_error=True)
             submission = dict(mode="enqueue", params_file=params, concept="verification", request_id="verify-queue")
             queued = await call("simulations_submit", **submission)
             job_id = queued["job_id"]
@@ -134,7 +152,13 @@ async def verify(report, live):
             await call("simulations_manage", job_id=job_id, action="stop")
             assert (await call("simulations_inspect", job_id=job_id))["status"] == "stopped"
             await call("simulations_manage", job_id=job_id, action="cleanup_stale")
-            assert (await call("backtests_list"))["total"] == 1
+            listing = (await call("backtests_list"))["data"]
+            counts = {item["file"]: item["rows"] for item in listing}
+            assert counts == {"example.csv": 2, "ties.csv": 20}, counts
+            tied = await call("backtests_analyze", file="ties.csv", view="score", limit=2)
+            assert tied["total"] == counts["ties.csv"]
+            assert [(row["code"], row["composite_score"]) for row in tied["data"]["rows"]] == [
+                (multiline, 0.4), ("x4", 0.4)]
             for view in ("summary", "filter", "score", "diversity"):
                 result = await call("backtests_analyze", file="example.csv", view=view, limit=1)
                 rows = result["data"]["head" if view == "summary" else "rows"]
@@ -161,6 +185,7 @@ async def verify(report, live):
             assert (await call("evolution_inspect", job_id=evo, view="results"))["data"]["results"]
             queued = (await call("evolution_run", mode="enqueue", evolution=settings, **recipe))["data"]
             await call("evolution_stop", job_id=queued["job_id"])
+            assert (await call("evolution_inspect", job_id=queued["job_id"]))["status"] == "stopped"
             seeded = await finish(call, await call("evolution_run", mode="from_backtest", backtest_file="example.csv",
                                                     evolution=settings, **recipe))
             assert seeded["result"]["matched"] == 2
@@ -224,6 +249,8 @@ async def verify(report, live):
                               pools={"field": ["volume"]}, rounds=1, evolution={"generations": 1, "top_k": 1})
             receipt = await finish(call, auto)
             assert receipt["result"]["rounds_completed"] == 1 and receipt["result"]["status"] == "ok", receipt
+            summary = await call("evolution_inspect", job_id=receipt["result"]["job_id"], view="results")
+            assert summary["data"]["results"]["final_results"]["total"] == 1
             pnl = await finish(call, await call("alphas_pnl", identifier="Example1", include_records=True))
             assert pnl["result"]["record_count"] == 3
             corr = await finish(call, await call("alphas_correlation", identifier="Example1", targets=["Example2"]))

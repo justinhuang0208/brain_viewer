@@ -2,7 +2,7 @@
 
 **AI-powered alpha research, automated simulations, and backtest analysis for WorldQuant BRAIN.**
 
-Brain Viewer (`brain_viewer`) connects coding agents such as Codex, Claude Code, and Pi Agent to WorldQuant BRAIN through a local Model Context Protocol (MCP) server. It also provides a standalone Python CLI and a desktop application for quantitative research.
+Brain Viewer (`brain_viewer`) connects coding agents such as Codex, Claude Code, and Pi Agent to WorldQuant BRAIN through a local Model Context Protocol (MCP) server. You can also run the same research workflows from the standalone Python CLI.
 
 The CLI includes 11 command groups, and the MCP server exposes 42 tools for exploring datasets, validating FASTEXPR formulas, running simulations, and analyzing results.
 
@@ -19,7 +19,7 @@ The CLI includes 11 command groups, and the MCP server exposes 42 tools for expl
 ```mermaid
 flowchart LR
     A["Codex / Claude Code / Pi Agent"] --> B["Brain Viewer MCP Server"]
-    C["Python CLI / Desktop App"] --> D["Research Services"]
+    C["Python CLI"] --> D["Research Services"]
     B --> D
     D --> E["Dataset & Operator Search"]
     D --> F["Alpha Validation & Simulation"]
@@ -29,7 +29,7 @@ flowchart LR
 
 A WorldQuant BRAIN account is required for live platform requests. Local operator lookup and formula validation can be used before login. Brain Viewer is an independent project and is not an official WorldQuant product.
 
-[CLI quick start](#cli-quick-start) · [Connect an MCP client](#connect-an-mcp-client) · [BRAIN login](#brain-login) · [CLI to MCP reference](#cli-to-mcp-reference) · [CLI reference](#cli-reference) · [Desktop app](#desktop-app)
+[CLI quick start](#cli-quick-start) · [Connect an MCP client](#connect-an-mcp-client) · [BRAIN login](#brain-login) · [CLI to MCP reference](#cli-to-mcp-reference) · [CLI reference](#cli-reference) · [Local data](#local-data)
 
 ## CLI quick start
 
@@ -137,13 +137,10 @@ python brain_cli.py auth login-status --json
 python brain_cli.py auth login
 ```
 
-The CLI, MCP server and desktop app share the saved session. For login through an MCP client, see the [authentication tools](#cli-to-mcp-reference).
+The CLI and MCP server share the saved session in `session.pkl` and `login_time.pkl`. For MCP login, see the [authentication tools](#cli-to-mcp-reference).
 
-- Use `Check Login` in the Simulation tab before running simulations.
-- When biometric verification (persona) is required, the app will try to open the persona page automatically in your browser.
-- After finishing the scan in browser, return to the app and click `我已完成驗證` to complete login confirmation.
-- Successful GUI or CLI login persists WQ cookies into `session.pkl` / `login_time.pkl`, so later Simulation and Dataset refresh flows can reuse the same login state.
-- CLI login stores a pending Persona session in `pending_session.pkl` / `pending_persona.json` while waiting for verification. This avoids creating a new Persona inquiry every time a different CLI command is run.
+- CLI and MCP login store the pending Persona session in `pending_session.pkl` and `pending_persona.json`, even when the initial challenge supplies no cookies. Completion requires a saved login cookie. If the saved session is unreadable, sign in again.
+- A failed login exits with code 1. For example, `python brain_cli.py auth login --credentials missing.json --json` returns `ok=false` with the reason in `errors` when the credentials file is missing and no inquiry is pending. A successful status check can report `not_logged_in`, `expired` or `persona_pending` with exit code 0.
 - `auth login-status` is a passive check: it validates saved cookies with `OPTIONS /simulations` and does not start a new Persona flow. Use `auth login` or Telegram `/refresh` when a new login is actually needed.
 
 ## CLI to MCP reference
@@ -252,7 +249,7 @@ python brain_cli.py operators search group --category Group --json
 # Show a specific template
 python brain_cli.py template show "[Default] Basic ts_rank"
 
-# Save a new template
+# Save a custom template under a name distinct from the built-in templates
 python brain_cli.py template save my_alpha --code "rank(close / open)"
 
 # Preview generated strategies from a template + pools
@@ -261,10 +258,10 @@ python brain_cli.py generate preview \
   --pool "field=close,open,volume" \
   --pool "window=5,10,20"
 
-# List backtest files
+# List backtest files. A formula spanning several lines counts as one CSV record.
 python brain_cli.py backtest list
 
-# Score and show top rows from a backtest CSV
+# Score the top rows. Equal scores retain CSV order, including at the cutoff.
 python brain_cli.py backtest score 20250417_231939.csv --top 10 --json
 
 # Diversity-filtered top candidates
@@ -310,6 +307,9 @@ python brain_cli.py evolution run \
   --pool "window=5,10,20,40" \
   --generations 20 --pop-size 50 --top-k 10
 
+# Export a backtest to a required destination
+python brain_cli.py backtest export 20250417_231939.csv --output results.json --format json
+
 # Seed evolution from an existing backtest CSV
 python brain_cli.py evolution from-backtest \
   --template-name "[Default] Basic ts_rank" \
@@ -354,6 +354,10 @@ python brain_cli.py worker status --json
 
 CLI job state for `simulate` and `evolution` is stored under `.brain_cli/jobs/<job_id>.json`. Use `simulate list` / `evolution list` to view all jobs. Stop a running job from another terminal with `simulate stop <job_id>` or `evolution stop <job_id>`.
 
+Each stop command accepts only its own job type. Stopping a pending evolution job immediately marks it as `stopped`. During auto-run, the active child simulation checks the parent stop request while waiting for authentication or polling results. A worker and a standalone Telegram poller share one polling lock across CLI and MCP processes in the same project.
+
+Use `simulate validate-params` to inspect `valid` before submission. A batch must contain at least one object. Each object needs a nonempty string `code`. Text settings must be nonempty strings, `delay` and `decay` must be integers, and `truncation` must be a finite number. Omit optional settings to use their defaults. Enqueue and immediate execution reject invalid batches before creating a job.
+
 Simulation jobs keep `completed_count`, `failed_count`, and `recovered_count` in the job summary. `status=done` means the worker has finished processing the queued items; inspect the summary counts to distinguish full success from completed jobs with failed items. During polling, each simulation item preserves `simulation_url`, `last_poll_status`, `last_progress`, `last_poll_at`, and `alpha_id` when available. Polling retries transient `500`, `502`, `503`, and `504` responses on the same simulation URL using `Retry-After` when present, otherwise capped exponential backoff.
 
 When alpha detail fetch succeeds, the raw `/alphas/<alpha_id>` JSON payload is saved under `data/alpha_details/<alpha_id>.json`; completed job items include `alpha_details_file` when available.
@@ -375,8 +379,6 @@ Reconciliation restores the first committed metrics for each job and item UUID f
 Alpha registry state is stored in `.brain_cli/alphas.sqlite`. This registry is an index over alpha code, WQ platform alpha IDs, simulation attempts, and lifecycle events; it does not replace job JSON or result CSV files. `simulate enqueue` records candidate alphas, and completed/failed simulations update the registry with metrics, links, errors, and history events.
 
 The registry is formula-family oriented: `alphas.alpha_hash` identifies normalized formula code, while `alpha_platform_ids.alpha_id` tracks every WQ platform alpha generated for that formula. A formula may have many platform alpha IDs because reruns and settings sweeps can create duplicate IDs. `canonical_alpha_id` is the stable representative used for formula-hash operations such as `alpha pnl <alpha_hash>`; `latest_alpha_id` and `latest_result_link` point to the newest observed platform result. `alpha show/history/promote/reject/pnl/correlation` accept either a formula hash or any known platform alpha ID.
-
-CLI authentication reuses the same persisted WQ cookie files as the GUI (`session.pkl` / `login_time.pkl`), matching the open_machine-style login flow.
 
 Important authentication behavior:
 - `auth login-status` only checks the current saved session. It does not call `POST /authentication` and therefore does not consume a new Persona inquiry.
@@ -431,7 +433,7 @@ python brain_cli.py telegram chat-id --write-env
 
 If multiple chats have interacted with the bot, the tool will list them and use the most recent one when `--write-env` is set.
 
-When GUI/CLI dataset refresh or simulation flows detect invalid login or expired session state, the app also sends Telegram notifications to the configured chat.
+Dataset refreshes and simulations can notify the configured Telegram chat when the saved session expires.
 
 #### Persistent worker behavior
 
@@ -452,95 +454,39 @@ Starting persistent brain worker…
 
 Use `--log-level DEBUG` for lower-level Telegram polling details, or `--log-level WARNING` to quiet normal heartbeat logs.
 
-This mirrors the open_machine-style worker pattern: one always-on process watches commands and pending work together.
-
-The desktop GUI auto-starts this worker on launch, so opening `app.py` also brings up the same background processing model.
-
-The Simulation tab now follows the same architecture: clicking **Run Simulation** enqueues a simulation job into `.brain_cli/jobs/`, and the persistent worker executes it. The GUI no longer runs the simulation request loop directly; instead, it polls the job state and updates the table/result flow from worker-owned job progress.
-
-## Desktop app
-
-The optional PySide6 app provides tabs for datasets, strategy generation, simulation and backtest results. Install its additional dependencies in the same environment and launch it from the repository root.
+To process queued simulations, start one worker in a separate terminal and leave it running. Check its status from your main terminal.
 
 ```bash
-python -m pip install PySide6 matplotlib google-generativeai
-python app.py
+python brain_cli.py worker run
 ```
-
-Opening the app also starts the background worker, which can execute pending simulation jobs.
-
-### Modules and Operations
-
-- **Datasets**
-  - The left panel lists `*_fields_formatted.csv` files under the `datasets/` directory
-  - The right panel shows a table to browse fields, filter, sort, and visualize distributions
-  - After selecting fields, click "Import Selected Fields to Generator" to send them to the Strategy Generator
-  - Search modes: Normal (keyword) / AI (Gemini semantic search)
-  - CLI API refresh uses WQ Brain `OPTIONS /simulations` to discover region-specific universes, then queries `data-sets` / `data-fields` per universe and caches field metadata in `datasets/datasets.sqlite`
-  - CLI and GUI dataset caches are separate: the GUI continues to browse `*_fields_formatted.csv`; the CLI reads `datasets/datasets.sqlite` after `datasets refresh`
-  - CLI dataset refresh waits for a user-triggered WQ session refresh and retries the same API request when a saved session expires mid-refresh
-  - WQ rate limits are handled by respecting `Retry-After` on HTTP 429 and retrying transient 500/502/503/504 responses
-  - Simulation workers read `x-ratelimit-limit`, `x-ratelimit-remaining`, and `x-ratelimit-reset` from `POST /simulations`; when the daily remaining count reaches 0, the next submit waits until reset before continuing. Telegram `/status` shows the latest simulation quota.
-
-- **Operators**
-  - CLI refresh uses WQ Brain `operators` to cache FASTEXPR operator metadata under `operators/operators.json`
-  - When an operator has a `documentation` path, refresh also caches detailed documentation under `operators/docs/<operator>.json`
-  - `level: null` is valid metadata and should not be interpreted as unavailable; some access tiers are shown in the website UI rather than this API field
-
-- **Backtests**
-  - Reads backtest data under `data/` (per your existing data format/process)
-  - Can import results to Simulation or Generator (follow the UI prompts)
-
-- **Strategy Generator**
-  - After importing fields from Datasets, combine with templates to build a list of strategies
-  - Use "Preview" to review output; or generate files into `alphas/`
-  - "Import to Simulation" sends the selected strategies to the Simulation tab
-
-- **Simulation**
-  - Run batch simulations for strategies imported from the Generator, with progress display and row-by-row highlight
-  - Outputs CSV and LOG files under the `data/` directory (filenames include timestamps)
-  - Requires WorldQuant Brain login credentials (see [BRAIN login](#brain-login))
-- **Background Worker**
-  - A persistent worker can monitor Telegram commands and continuously drain pending simulation jobs from `.brain_cli/jobs/`
-  - Launching the GUI will also auto-start this worker in the background
-
----
-
-### Gemini API Setup (AI Search)
-
-1) Obtain an API Key:
-   - Request a Gemini API Key in Google AI Studio
-
-2) Save the key into `.env`:
 
 ```bash
-echo "GEMINI_API_KEY=your_api_key" >> .env
+python brain_cli.py worker status --json
 ```
 
-3) Ensure packages are installed:
+MCP clients can use `worker_start` and `worker_status`. Keep the returned `operation_id` to stop that worker with `operations_stop_service`.
 
-```bash
-pip install google-generativeai python-dotenv
-```
+Simulation workers read `x-ratelimit-limit`, `x-ratelimit-remaining` and `x-ratelimit-reset` from simulation responses. When the daily quota reaches zero, the worker waits for the reset before submitting again. Telegram `/status` shows the latest quota.
 
-4) After launching the app, switch to "AI Search" in the top-right of the Datasets tab. Enter a natural-language description of what you are looking for (e.g., "indicators related to earnings momentum"). The system will perform semantic matching to suggest relevant fields.
+## Local data
 
-Common issues:
-- If the status bar indicates an invalid API key or the feature is disabled, ensure `.env` exists, the content is correct, and the terminal process has permission to read it.
+### Dataset and operator caches
 
----
+`datasets refresh` discovers universes with `OPTIONS /simulations`, then queries `data-sets` and `data-fields` per universe. It stores the results in `datasets/datasets.sqlite`. If authentication expires, refresh waits for you to sign in and retries the request. It respects `Retry-After` on HTTP 429 and retries transient 500, 502, 503 and 504 responses.
 
-### Add a New Dataset
+`operators refresh` stores FASTEXPR metadata in `operators/operators.json` and available documentation in `operators/docs/<operator>.json`. A null `level` is valid. The BRAIN website displays some access tiers separately.
 
-Location: `datasets/`
+### Add a local CSV dataset
 
-GUI CSV filename rule: Must match `*_fields_formatted.csv`, for example: `custom_demo_fields_formatted.csv`
+The CLI reads `*_fields_formatted.csv` files until `datasets.sqlite` contains fields or records a successful refresh. A failed first refresh keeps CSV files available. A successful refresh takes precedence even if it returns zero fields. Use a separate directory for custom CSV files if you also refresh the SQLite cache.
+
+CSV queries apply only the scope filters you specify. For `list`, `show`, `search` and `export-fields`, a row must match every requested `Region`, `Delay` and `Universe` value. A missing column or blank value cannot satisfy that filter. An export with no matches fails before writing the destination.
 
 Required columns (case-sensitive):
 - `Field` (string, field name)
 - `Description` (text description)
 - `Type` (recommended categories such as Vector/Matrix/Scalar)
-- `Coverage` (coverage; recommended as a percentage string like `95%`. If numeric, the app will append `%` automatically)
+- `Coverage` (percentage string such as `95%`)
 - `Users` (integer)
 - `Alphas` (integer)
 
@@ -568,16 +514,8 @@ demo_beta,Market beta estimate,Scalar,USA,1,TOP500,80%,60,180
 demo_inst_density,Institutional density,Matrix,USA,1,TOPSP500,75%,40,120
 ```
 
-Save the above as `datasets/custom_demo_fields_formatted.csv`, then return to the app and click it in the left list to load. The app will automatically create a corresponding `.db` (SQLite) in the same directory to accelerate browsing and sorting.
+Save the example as `custom_datasets/custom_demo_fields_formatted.csv` and inspect it with the CLI.
 
-### FAQ
-
-- macOS display issues?
-  - This project enforces a light color palette. If the appearance looks abnormal, please update PySide6 and matplotlib.
-
----
-
-### Versions and Outputs
-
-- Generated strategy files: `alphas/alpha_custom_YYYYmmdd_HHMMSS.py`
-- Simulation outputs: `data/YYYYmmdd_HHMMSS.csv` and the corresponding `.log`
+```bash
+python brain_cli.py datasets --datasets-dir custom_datasets show custom_demo --json
+```

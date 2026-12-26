@@ -3,8 +3,7 @@
 """
 cli_services.py — Pure-Python service layer for brain_cli.py.
 
-Zero Qt / GUI dependencies.  All public functions return plain dicts, lists,
-or DataFrames so the CLI can easily serialise to JSON or plain text.
+Shared services for CLI commands, MCP tools and the background worker.
 """
 
 from __future__ import annotations
@@ -44,7 +43,6 @@ from wq_session import (
     clear_login_state,
     extract_persona_url,
     get_session_for_request,
-    load_login_cookies,
     load_pending_persona_session,
     load_persisted_session,
     save_login_cookies,
@@ -90,7 +88,6 @@ DATASET_FIELD_COLUMNS = [
     "Alphas",
 ]
 
-# Simulation CSV header (matches WQSession output in simulation.py)
 SIM_CSV_HEADER = [
     "passed", "delay", "region", "neutralization", "decay", "truncation",
     "sharpe", "fitness", "turnover", "weight", "subsharpe", "correlation",
@@ -276,7 +273,14 @@ def _check_reference(job, uid, refs):
     # Run under the manifest write lock before publishing a remote reference.
     for source in ("simulation_items", "failed_items", "completed_rows"):
         for other in job.get(source, []):
-            if not other.get("uuid") or other["uuid"] == uid:
+            if other.get("uuid") == uid:
+                continue
+            if source == "completed_rows":
+                # A poll can reveal an ID that a legacy row stores only in its link.
+                row = other.get("row")
+                if refs.get("alpha_id") and row and len(row) > 13 and alpha_id_from_link(row[13]) == refs["alpha_id"]:
+                    raise AmbiguousSimulation("alpha_id already belongs to another input")
+            elif not other.get("uuid"):
                 continue
             for key in ("simulation_url", "alpha_id"):
                 if refs.get(key) and refs[key] == other.get(key):
@@ -441,7 +445,7 @@ def _request_interactive_session_refresh(credentials_path: str,
         logging.warning("Unable to start Telegram session refresh flow: %s", exc)
         _notify_login_issue(
             reason,
-            detail="Use Telegram /refresh or GUI Check Login to refresh the WQ session.",
+            detail="Use Telegram /refresh or run python brain_cli.py auth login to refresh the WQ session.",
             cooldown_key="interactive-session-refresh-fallback",
         )
         return {"status": "notification_failed", "message": str(exc)}
@@ -485,7 +489,8 @@ def _write_alpha_pnl_payload(alpha_id: str, payload: dict, *, output_path: Optio
         with open(output_path, "w", encoding="utf-8", newline="") as fh:
             writer = csv.writer(fh)
             writer.writerow(headers)
-            writer.writerows(records)
+            for record in records:
+                writer.writerow([record.get(key) for key in headers] if isinstance(record, dict) else record)
         return output_path
 
     raise ValueError(f"Unsupported PnL output format: {output_format}")
@@ -819,7 +824,7 @@ def auth_login_status(credentials_path: str = CREDS_PATH) -> dict:
     if session is None:
         return dict(auth_timing(None), status="not_logged_in", next_action="start",
                     message="No saved WQ session. Run auth login to start a Persona flow.")
-    _, login_time = load_login_cookies(session)
+    login_time = session.login_time
     info = auth_timing(login_time)
     info["login_age"] = str(datetime.datetime.now() - login_time).split(".")[0] if login_time else None
     try:
@@ -1019,23 +1024,47 @@ def _db_row_to_dataset_record(row: sqlite3.Row) -> dict:
     }
 
 
-def _legacy_datasets_list(datasets_dir: str = DATASETS_DIR) -> List[dict]:
+def _legacy_dataset_ids(datasets_dir: str) -> List[str]:
+    return sorted(p.name.removesuffix("_fields_formatted.csv")
+                  for p in Path(datasets_dir).glob("*_fields_formatted.csv") if p.is_file())
+
+
+def _legacy_datasets_list(datasets_dir: str = DATASETS_DIR, region: Optional[str] = None,
+                          delay: Optional[int] = None, universe: Optional[str] = None) -> List[dict]:
     out = []
-    if not os.path.isdir(datasets_dir):
-        return out
-    for fn in sorted(os.listdir(datasets_dir)):
-        if fn.endswith("_fields_formatted.csv"):
-            ds_id = fn.replace("_fields_formatted.csv", "")
-            fp    = os.path.join(datasets_dir, fn)
-            size  = os.path.getsize(fp)
-            try:
-                df = pd.read_csv(fp, nrows=0)
-                with open(fp, encoding="utf-8") as fh:
-                    rows = sum(1 for _ in fh) - 1
-            except Exception:
-                rows = -1
-            out.append({"dataset_id": ds_id, "file": fn, "rows": rows, "size_bytes": size})
+    scoped = any(value is not None for value in (region, delay, universe))
+    for ds_id in _legacy_dataset_ids(datasets_dir):
+        path = Path(datasets_dir, f"{ds_id}_fields_formatted.csv")
+        try:
+            if scoped:
+                df = _legacy_datasets_show(ds_id, datasets_dir, region, delay, universe)
+                if df is None:
+                    continue
+                rows = len(df)
+            else:
+                with path.open(encoding="utf-8-sig", newline="") as fh:
+                    rows = sum(1 for row in csv.reader(fh) if row) - 1
+        except (OSError, ValueError, csv.Error):
+            if scoped:
+                continue
+            rows = -1
+        out.append({"dataset_id": ds_id, "file": path.name, "rows": rows, "size_bytes": path.stat().st_size})
     return out
+
+
+@contextmanager
+def _dataset_reader(datasets_dir: str):
+    """Use CSV until SQLite has data or a committed refresh, even one with zero rows."""
+    if not os.path.exists(_datasets_db_path(datasets_dir)):
+        yield None
+        return
+    with _datasets_db(datasets_dir) as conn:
+        ready = conn.execute("""
+            SELECT EXISTS(SELECT 1 FROM dataset_fields)
+                OR EXISTS(SELECT 1 FROM refresh_runs WHERE status = 'ok')
+                OR EXISTS(SELECT 1 FROM scope_refresh WHERE full_at IS NOT NULL OR partial_at IS NOT NULL)
+        """).fetchone()[0]
+        yield conn if ready else None
 
 
 def datasets_list(
@@ -1046,11 +1075,10 @@ def datasets_list(
 ) -> List[dict]:
     """List available local dataset metadata from the SQLite cache."""
     db_path = _datasets_db_path(datasets_dir)
-    if not os.path.exists(db_path):
-        return _legacy_datasets_list(datasets_dir)
-
-    where, params = _dataset_scope_where(region, delay, universe)
-    with _datasets_db(datasets_dir) as conn:
+    with _dataset_reader(datasets_dir) as conn:
+        if conn is None:
+            return _legacy_datasets_list(datasets_dir, region, delay, universe)
+        where, params = _dataset_scope_where(region, delay, universe)
         rows = conn.execute(
             f"""
             SELECT
@@ -1084,14 +1112,14 @@ def datasets_list(
 
 def datasets_scopes(datasets_dir: str = DATASETS_DIR) -> List[dict]:
     """Preserve region/delay totals and separately report per-universe completeness."""
-    if not os.path.exists(_datasets_db_path(datasets_dir)):
-        files = _legacy_datasets_list(datasets_dir)
-        if not files:
-            return []
-        return [dict(region=None, delay=None, universes="", datasets=len(files), fields=None,
-                     rows=sum(max(0, f["rows"]) for f in files), updated_at=None,
-                     cache_backend="legacy_csv", completeness="unknown", universe_details=[])]
-    with _datasets_db(datasets_dir) as conn:
+    with _dataset_reader(datasets_dir) as conn:
+        if conn is None:
+            files = _legacy_datasets_list(datasets_dir)
+            if not files:
+                return []
+            return [dict(region=None, delay=None, universes="", datasets=len(files), fields=None,
+                         rows=sum(max(0, f["rows"]) for f in files), updated_at=None,
+                         cache_backend="legacy_csv", completeness="unknown", universe_details=[])]
         totals = conn.execute("""
             SELECT region, delay, GROUP_CONCAT(DISTINCT universe) AS universes,
                    COUNT(DISTINCT dataset_id) AS datasets, COUNT(DISTINCT field_id) AS fields,
@@ -1143,7 +1171,7 @@ def _wait_for_dataset_session_refresh(
     cooldown_key: str = "datasets-auth-refresh",
 ) -> requests.Session:
     refresh_instruction = (
-        "請在 Telegram 使用 /refresh 或透過 GUI/CLI 重新建立 WQ session；"
+        "請在 Telegram 使用 /refresh 或執行 python brain_cli.py auth login 重新建立 WQ session；"
         "datasets refresh 會等待刷新完成後繼續。"
     )
     persona_url = extract_persona_url(response) if response is not None else None
@@ -1312,9 +1340,10 @@ def datasets_refresh(datasets_dir: str = DATASETS_DIR,
             }
 
     skipped = []
-    if incremental:
-        if selected_dataset_id or max_datasets is not None:
-            return dict(status="error", message="Incremental refresh requires full universe scopes.")
+    if incremental and (selected_dataset_id or max_datasets is not None):
+        return dict(status="error", message="Incremental refresh requires full universe scopes.")
+    # Defer database creation until fetching succeeds.
+    if incremental and os.path.exists(_datasets_db_path(datasets_dir)):
         with _datasets_db(datasets_dir) as conn:
             full = {r[0] for r in conn.execute(
                 "SELECT universe FROM scope_refresh WHERE region=? AND delay=? AND full_at IS NOT NULL",
@@ -1572,11 +1601,26 @@ def datasets_refresh(datasets_dir: str = DATASETS_DIR,
     }
 
 
-def _legacy_datasets_show(dataset_id: str, datasets_dir: str = DATASETS_DIR) -> Optional[pd.DataFrame]:
+def _legacy_datasets_show(dataset_id: str, datasets_dir: str = DATASETS_DIR,
+                          region: Optional[str] = None, delay: Optional[int] = None,
+                          universe: Optional[str] = None) -> Optional[pd.DataFrame]:
+    """Unscoped reads accept older CSVs. Explicit filters require a matching field."""
     fp = os.path.join(datasets_dir, f"{dataset_id}_fields_formatted.csv")
     if not os.path.exists(fp):
         return None
-    return pd.read_csv(fp)
+    df = pd.read_csv(fp)
+    for column, wanted in (("Region", region), ("Delay", delay), ("Universe", universe)):
+        if wanted is None:
+            continue
+        if column not in df:
+            return None
+        if column == "Delay":
+            df = df[pd.to_numeric(df[column], errors="coerce") == wanted]
+        else:
+            df = df[df[column].astype("string").str.strip().str.upper() == wanted.strip().upper()]
+        if df.empty:
+            return None
+    return df
 
 
 def datasets_show(
@@ -1587,12 +1631,10 @@ def datasets_show(
     universe: Optional[str] = None,
 ) -> Optional[pd.DataFrame]:
     """Return DataFrame of fields for *dataset_id*, or None if not found."""
-    db_path = _datasets_db_path(datasets_dir)
-    if not os.path.exists(db_path):
-        return _legacy_datasets_show(dataset_id, datasets_dir)
-
-    where, params = _dataset_scope_where(region, delay, universe)
-    with _datasets_db(datasets_dir) as conn:
+    with _dataset_reader(datasets_dir) as conn:
+        if conn is None:
+            return _legacy_datasets_show(dataset_id, datasets_dir, region, delay, universe)
+        where, params = _dataset_scope_where(region, delay, universe)
         rows = conn.execute(
             f"""
             SELECT *
@@ -1613,16 +1655,15 @@ def datasets_search(query: str, datasets_dir: str = DATASETS_DIR,
                     delay: Optional[int] = None,
                     universe: Optional[str] = None) -> List[dict]:
     """Simple text search across field names and descriptions."""
-    db_path = _datasets_db_path(datasets_dir)
-    if os.path.exists(db_path):
-        where, params = _dataset_scope_where(region, delay, universe)
-        search = f"%{query.lower()}%"
-        extra = ""
-        extra_params: List[Any] = []
-        if dataset_id:
-            extra = " AND dataset_id = ?"
-            extra_params.append(dataset_id)
-        with _datasets_db(datasets_dir) as conn:
+    with _dataset_reader(datasets_dir) as conn:
+        if conn is not None:
+            where, params = _dataset_scope_where(region, delay, universe)
+            search = f"%{query.lower()}%"
+            extra = ""
+            extra_params: List[Any] = []
+            if dataset_id:
+                extra = " AND dataset_id = ?"
+                extra_params.append(dataset_id)
             rows = conn.execute(
                 f"""
                 SELECT *
@@ -1633,39 +1674,33 @@ def datasets_search(query: str, datasets_dir: str = DATASETS_DIR,
                 """,
                 [*params, *extra_params, search, search, search],
             ).fetchall()
-        return [
-            {
-                "dataset_id": row["dataset_id"],
-                "field": row["field_id"],
-                "description": row["description"],
-                "type": row["type"],
-                "region": row["region"],
-                "delay": row["delay"],
-                "universe": row["universe"],
-                "coverage": _format_coverage(row["coverage"]),
-                "users": row["user_count"],
-                "alphas": row["alpha_count"],
-            }
-            for row in rows
-        ]
+            return [
+                {
+                    "dataset_id": row["dataset_id"],
+                    "field": row["field_id"],
+                    "description": row["description"],
+                    "type": row["type"],
+                    "region": row["region"],
+                    "delay": row["delay"],
+                    "universe": row["universe"],
+                    "coverage": _format_coverage(row["coverage"]),
+                    "users": row["user_count"],
+                    "alphas": row["alpha_count"],
+                }
+                for row in rows
+            ]
 
     results = []
-    if dataset_id:
-        targets = [dataset_id]
-    else:
-        targets = [e["dataset_id"] for e in datasets_list(datasets_dir)]
+    targets = [dataset_id] if dataset_id else _legacy_dataset_ids(datasets_dir)
 
     q = query.lower()
     for ds_id in targets:
-        df = _legacy_datasets_show(ds_id, datasets_dir)
+        df = _legacy_datasets_show(ds_id, datasets_dir, region, delay, universe)
         if df is None:
             continue
         for _, row in df.iterrows():
             field = str(row.get("Field", "")).lower()
             desc  = str(row.get("Description", "")).lower()
-            if any(wanted is not None and str(row.get(key, "")).upper() != str(wanted).upper()
-                   for key, wanted in (("Region", region), ("Delay", delay), ("Universe", universe))):
-                continue
             if q in field or q in desc or q in ds_id.lower():
                 results.append({
                     "dataset_id":  ds_id,
@@ -1950,6 +1985,8 @@ def templates_show(name: str, templates_dir: str = TEMPLATES_DIR) -> Optional[di
 def templates_save(name: str, code: str, description: str = "",
                    templates_dir: str = TEMPLATES_DIR) -> dict:
     """Save or update a custom template. Returns dict with path info."""
+    if name in DEFAULT_TEMPLATES:
+        return {"status": "error", "message": "Cannot overwrite a default template."}
     os.makedirs(templates_dir, exist_ok=True)
     # Check if it already exists (update)
     if os.path.isdir(templates_dir):
@@ -2017,7 +2054,7 @@ def templates_placeholders(name: str, templates_dir: str = TEMPLATES_DIR) -> dic
 
 def _eliminate_dead_code(code: str) -> str:
     """Remove demonstrably unreachable variable assignments from alpha code."""
-    _assign_pat = re.compile(r'^\s*([A-Za-z_]\w*)\s*=\s*(.+)$')
+    _assign_pat = re.compile(r'^\s*([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$')
     _ident_pat  = re.compile(r'\b([A-Za-z_]\w*)\b')
 
     lines      = code.split('\n')
@@ -2029,8 +2066,13 @@ def _eliminate_dead_code(code: str) -> str:
 
     assignments: dict = {}
     for orig_idx, ln in non_empty:
+        # A line can be removed only when it contains one complete statement.
+        if ";" in ln.removesuffix(";") or not _balanced_delimiters(ln)["ok"]:
+            return code
         m = _assign_pat.match(ln)
         if m:
+            if m.group(1) in assignments:
+                return code
             assignments[m.group(1)] = (orig_idx, ln)
 
     if not assignments:
@@ -2149,8 +2191,12 @@ def backtest_list(data_dir: str = DATA_DIR) -> List[dict]:
             fp = os.path.join(data_dir, fn)
             sz = os.path.getsize(fp)
             try:
-                rows = sum(1 for _ in open(fp, encoding="utf-8-sig")) - 1
-            except Exception:
+                # Match backtest_load's CSV parsing without keeping the full file in memory.
+                with pd.read_csv(fp, encoding="utf-8-sig", chunksize=10_000) as chunks:
+                    rows = sum(len(chunk) for chunk in chunks)
+            except pd.errors.EmptyDataError:
+                rows = 0
+            except (OSError, ValueError):
                 rows = -1
             out.append({"file": fn, "path": fp, "rows": rows, "size_bytes": sz})
     return out
@@ -2223,10 +2269,10 @@ def _compute_composite_score(row: dict,
                               fitness_weight:   float = 0.30,
                               subsharpe_weight: float = 0.20,
                               turnover_weight:  float = 0.10) -> float:
-    """Compute scalar composite score for one backtest row (mirrors evolution.py)."""
+    """Compute the composite score for one backtest row."""
     def _f(key: str, default: float = 0.0) -> float:
         try:
-            return float(row.get(key, default) or default)
+            return float(row.get(key, default))
         except (ValueError, TypeError):
             return float(default)
 
@@ -2257,7 +2303,7 @@ def backtest_score(filename: str, top_n: int = 0,
     if df is None:
         return None
     df["composite_score"] = df.apply(lambda r: _compute_composite_score(r.to_dict()), axis=1)
-    df = df.sort_values("composite_score", ascending=False).reset_index(drop=True)
+    df = df.sort_values("composite_score", ascending=False, kind="stable").reset_index(drop=True)
     if top_n > 0:
         df = df.head(top_n)
     return df
@@ -2269,12 +2315,14 @@ def backtest_diversity_filter(filename: str, top_n: int = 20,
     """
     Return up to *top_n* rows that are diverse in code content.
 
-    Uses character-level jaccard similarity on code tokens to filter near-duplicates.
+    Uses Jaccard similarity on code tokens to filter near-duplicates.
     Rows are first sorted by composite_score so the best are kept.
     """
     df = backtest_score(filename, data_dir=data_dir)
-    if df is None or "code" not in df.columns:
+    if df is None:
         return df
+    if top_n <= 0 or "code" not in df.columns:
+        return df.head(max(0, top_n))
 
     def _tokenset(code: str) -> set:
         return set(re.findall(r'\b\w+\b', str(code).lower()))
@@ -2288,17 +2336,11 @@ def backtest_diversity_filter(filename: str, top_n: int = 20,
     tok_sets: List[set] = []
     for _, row in df.iterrows():
         ts = _tokenset(row.get("code", ""))
-        if not selected:
+        if all(_jaccard(ts, s) < (1.0 - min_hamming) for s in tok_sets):
             selected.append(row)
             tok_sets.append(ts)
-            continue
-        # Accept row if it is sufficiently different from all already-selected rows
-        max_sim = max(_jaccard(ts, s) for s in tok_sets)
-        if max_sim < (1.0 - min_hamming):
-            selected.append(row)
-            tok_sets.append(ts)
-        if len(selected) >= top_n:
-            break
+            if len(selected) >= top_n:
+                break
 
     return pd.DataFrame(selected).reset_index(drop=True)
 
@@ -2307,6 +2349,8 @@ def backtest_export(filename: str, output_path: str,
                     format: str = "csv",
                     data_dir: str = DATA_DIR) -> dict:
     """Export backtest data to a file."""
+    if not output_path or not str(output_path).strip():
+        return {"status": "error", "message": "An output file path is required."}
     df = backtest_load(filename, data_dir)
     if df is None:
         return {"status": "error", "message": f"File '{filename}' not found."}
@@ -2318,35 +2362,32 @@ def backtest_export(filename: str, output_path: str,
 
 
 # ---------------------------------------------------------------------------
-# CLI WQ Session (no Qt dependencies)
+# CLI WQ Session
 # ---------------------------------------------------------------------------
 
 class _StopFlag:
-    def __init__(self, job_id: Optional[str] = None):
-        self._job_id = job_id
+    def __init__(self, job_id: Optional[str] = None, owner_job_id: Optional[str] = None):
+        self._ids = tuple(uid for uid in (job_id, owner_job_id) if uid)
         self.stop_requested = False
 
     def check(self):
-        if self._job_id and JobStore.is_stop_requested(self._job_id):
+        if any(JobStore.is_stop_requested(uid) for uid in self._ids):
             self.stop_requested = True
         return self.stop_requested
 
 
 class CLISimulationSession(BrainSession):
-    """
-    Headless version of WQSession from simulation.py.
-    Writes results to CSV and updates job state. No Qt signals.
-    """
+    """Run simulations, write CSV results and update job state."""
 
     def __init__(self, credentials_path: str = CREDS_PATH,
                  existing_session: Optional[requests.Session] = None,
                  job_id: Optional[str] = None,
                  output_csv: Optional[str] = None,
-                 progress_cb=None):
+                 progress_cb=None, *, stop_flag: Optional[_StopFlag] = None):
         super().__init__()
         self._job_id     = job_id
         self._credentials_path = credentials_path
-        self._stop_flag  = _StopFlag(job_id)
+        self._stop_flag  = stop_flag or _StopFlag(job_id)
         self._progress_cb = progress_cb
         self._quota_lock = Lock()
         self._submit_lock = Lock()
@@ -2367,7 +2408,7 @@ class CLISimulationSession(BrainSession):
                 requests.utils.dict_from_cookiejar(existing_session.cookies))
             self.headers = existing_session.headers.copy()
             self.auth    = getattr(existing_session, "auth", None)
-        else:
+        elif not self._stop_flag.check():
             self._login(credentials_path)
 
     def _login(self, credentials_path: str):
@@ -2859,29 +2900,32 @@ class CLISimulationSession(BrainSession):
         if self.login_expired:
             return []
         job = JobStore.get(self._job_id) if self._job_id else {}
-        completed = list(job.get("completed_rows", []))
-        done = {r["uuid"] for r in completed}
+        completed = []
+        done = {r["uuid"] for r in job.get("completed_rows", [])}
         failed = {r["uuid"] for r in job.get("failed_items", [])}
         finished = done | failed
         registry = get_registry()
+        if not done:
+            _sync_results(self._csv_file, [])
         if self._job_id:
             # A killed executor can leave a committed result without a manifest row.
             committed = registry.completed_simulations(self._job_id)
             finished.update(committed)  # Never resubmit if repairing the local files fails.
+            if done:
+                issues = {"ambiguous": [], "errors": []}
+                completed = _repair_completed(job, self._csv_file, registry, committed, issues, recovered=False)
+                for issue in issues["ambiguous"] + issues["errors"]:
+                    self._emit(f"Could not verify completed simulation: {issue}")
             for sim in params:
                 uid = sim["uuid"]
-                if uid in committed and (uid not in done or uid in failed):
+                if uid in committed and uid not in done:
                     saved = self._simulation_item_state(uid)
                     try:
                         result = _committed_result(committed[uid], sim, uid, saved.get("alpha_id"),
                                                    saved.get("simulation_url"))
-                        _save_success(self._job_id, self._csv_file, result, registry, committed=True)
+                        _save_success(self._job_id, self._csv_file, result, registry, completed, committed=True)
                     except Exception as exc:
                         self._emit(f"Could not restore completed simulation {uid}: {exc}")
-            if committed:
-                # Restoration can add a row or correct an existing one.
-                completed = JobStore.get(self._job_id).get("completed_rows", [])
-        _sync_results(self._csv_file, completed)
         with ThreadPoolExecutor(max_workers=SIMULATION_MAX_WORKERS) as executor:
             futures = {executor.submit(self._process_one, sim): sim for sim in params
                        if sim.get("uuid") not in finished}
@@ -2909,14 +2953,14 @@ class CLISimulationSession(BrainSession):
                     continue
                 try:
                     if self._job_id:
-                        _save_success(self._job_id, self._csv_file, result, registry)
+                        _save_success(self._job_id, self._csv_file, result, registry, completed)
                     else:
                         registry.record_simulation_row(result["row"], job_id=None, params=sim)
                         _sync_results(self._csv_file, completed + [result])
+                        completed.append(result)
                 except Exception as exc:
                     self._emit(f"Could not save completed simulation {result.get('uuid')}: {exc}")
                     continue
-                completed.append(result)
         return completed
 
     def _save_failure(self, sim, result, registry):
@@ -3343,6 +3387,36 @@ def _formula_warnings(params, warnings):
     return estimates
 
 
+class InvalidSimulationParams(ValueError):
+    def __init__(self, report):
+        self.report = report
+        super().__init__(report["errors"][0]["message"])
+
+
+def _simulation_input_errors(params):
+    """Check executable fields without consulting the live catalog or local cache."""
+    if not isinstance(params, list) or not params:
+        return [{"message": "params payload must be a nonempty list"}]
+    errors = []
+    for index, item in enumerate(params):
+        if not isinstance(item, dict):
+            errors.append(dict(index=index, message="parameter entry must be a dict"))
+            continue
+        for key in ("code", "neutralization", "universe", "region", "nanHandling", "pasteurization"):
+            if key == "code" or key in item:
+                value = item.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    errors.append(dict(index=index, field=key, message=f"{key} must be a nonempty string"))
+        for key in ("delay", "decay"):
+            if key in item and type(item[key]) is not int:
+                errors.append(dict(index=index, field=key, message=f"{key} must be an integer"))
+        if "truncation" in item:
+            value = item["truncation"]
+            if type(value) is not int and (type(value) is not float or not math.isfinite(value)):
+                errors.append(dict(index=index, field="truncation", message="truncation must be a finite number"))
+    return errors
+
+
 def validate_simulation_params_payload(params: Any, meta: Any = None) -> dict:
     """Validate simulation params and optional experiment metadata.
 
@@ -3350,7 +3424,7 @@ def validate_simulation_params_payload(params: Any, meta: Any = None) -> dict:
     batches before enqueue without calling WQ Brain or depending on live API
     choices.
     """
-    errors: list[dict] = []
+    errors = _simulation_input_errors(params)
     warnings: list[dict] = []
 
     if not isinstance(params, list):
@@ -3359,7 +3433,7 @@ def validate_simulation_params_payload(params: Any, meta: Any = None) -> dict:
             "valid": False,
             "params_count": 0,
             "meta_count": None,
-            "errors": [{"message": "params payload must be a list"}],
+            "errors": errors,
             "warnings": [],
         }
 
@@ -3371,13 +3445,11 @@ def validate_simulation_params_payload(params: Any, meta: Any = None) -> dict:
 
     for idx, item in enumerate(params):
         if not isinstance(item, dict):
-            errors.append({"index": idx, "message": "parameter entry must be a dict"})
             continue
 
-        code = str(item.get("code") or "").strip()
-        if not code:
-            errors.append({"index": idx, "message": "missing code"})
-        else:
+        code = item.get("code")
+        if isinstance(code, str) and code.strip():
+            code = code.strip()
             code_counts[code] = code_counts.get(code, 0) + 1
             balanced = _balanced_delimiters(code)
             if not balanced.get("ok"):
@@ -3564,6 +3636,9 @@ def simulate_enqueue(
     request_id: Optional[str] = None,
 ) -> str:
     """Reserve the request before registering it. Only publish fully queued jobs."""
+    validation = validate_simulation_params_payload(params, meta)
+    if not validation["valid"]:
+        raise InvalidSimulationParams(validation)
     if request_id is not None and (not isinstance(request_id, str) or not request_id.strip()):
         raise ValueError("Expected a nonempty request_id")
     # Preserve intentional reruns without a key. Explicit item IDs can also identify a retry.
@@ -3760,10 +3835,9 @@ def _prepare_claim(job):
     """Validate before login so damaged or legacy state can never cause a fresh POST."""
     payload = job.get("params")
     params = payload.get("params") if isinstance(payload, dict) else None
-    if not isinstance(params, list) or not params or any(
-            not isinstance(p, dict) or not isinstance(p.get("code"), str) or not p["code"].strip()
-            for p in params):
-        raise ValueError("Invalid simulation parameters")
+    errors = _simulation_input_errors(params)
+    if errors:
+        raise ValueError(errors[0]["message"])
     if not job.get("resume_version"):
         if any(job.get(k) for k in ("simulation_items", "completed_rows", "failed_items", "recovered_items",
                                     "processed_count", "completed_count", "failed_count", "started_at", "result_file")):
@@ -3837,18 +3911,22 @@ def _run_claimed(job, progress_cb):
     params = job["params"]["params"]
     credentials_path = job["params"].get("credentials_path", CREDS_PATH)
     output_csv = job["result_file"]
+    # A synchronous auto-run cannot forward cancellation while blocked in login or polling.
+    owner = job.get("owner_job_id") if _simulation_job_executor(job) == "parent" else None
+    stop_flag = _StopFlag(job_id, owner)
     try:
         session = CLISimulationSession(
             credentials_path=credentials_path,
             job_id=job_id,
             output_csv=output_csv,
             progress_cb=progress_cb,
+            stop_flag=stop_flag,
         )
-        if not session.login_expired:
+        if not session.login_expired and not stop_flag.check():
             session.simulate(params)
 
         def _finish_job(done_job):
-            stopped = JobStore.is_stop_requested(job_id)
+            stopped = stop_flag.check()
             _refresh_simulation_summary(done_job)
             incomplete = done_job["processed_count"] != done_job["total_count"] or any(
                 f.get("error_code") in ("internal_error", "submit_unknown", "ambiguous")
@@ -3885,15 +3963,27 @@ def simulate_status(job_id: str) -> Optional[dict]:
     return JobStore.get(job_id)
 
 
-def simulate_stop(job_id: str) -> dict:
+def _stop_job(job_id: str, kind: str) -> dict:
     def stop(job):
+        if job.get("type") != kind:
+            raise ValueError(f"Job {job_id} is not a {kind} job.")
         JobStore.request_stop(job_id)
         if job["status"] in ("pending", "preparing", "login_expired"):
             job.update(status="stopped", stop_reason="user", progress_message="Stopped before claim.")
-            _refresh_simulation_summary(job)
-    if not JobStore.mutate(job_id, stop):
+            if kind == "simulate":
+                _refresh_simulation_summary(job)
+
+    try:
+        job = JobStore.mutate(job_id, stop)
+    except ValueError as exc:
+        return {"status": "error", "message": str(exc)}
+    if not job:
         return {"status": "error", "message": f"Job {job_id} not found."}
-    return {"status": "ok", "message": f"Stop requested for job {job_id}."}
+    return {"status": "ok", "message": f"Stop requested for {kind} job {job_id}."}
+
+
+def simulate_stop(job_id: str) -> dict:
+    return _stop_job(job_id, "simulate")
 
 
 def simulate_results(job_id: str, limit: int = 100) -> Optional[dict]:
@@ -3996,15 +4086,13 @@ def _committed_result(record, simulation, uid, alpha_id, url):
                 status="done", row=row)
 
 
-def _check_completed_identity(job, entry, simulation, *, clearing_failure):
+def _check_completed_identity(job, entry, simulation):
     uid, aid, row = entry["uuid"], entry["alpha_id"], entry["row"]
     _check_reference(job, uid, entry)
     expected = _effective_settings(simulation)
     if (alpha_id_from_link(row[13]) != aid or str(row[14]).strip() != simulation["code"].strip()
             or any(row[i] != expected[SIM_CSV_HEADER[i]] for i in (1, 2, 3, 4, 5, 12))):
         raise AmbiguousSimulation("Manifest row conflicts with simulation identity")
-    if not clearing_failure:
-        return
     if sum(_same_item(other, entry) for other in job["completed_rows"]) > 1:
         raise AmbiguousSimulation("Multiple completed rows for the same simulation")
     url = entry.get("simulation_url")
@@ -4044,7 +4132,7 @@ def _refresh_after_success(job, recovered):
     job["progress_message"] = f"Processed {job['processed_count']}/{job['total_count']}"
 
 
-def _save_success(job_id, path, result, registry, *, recovered=False, committed=False):
+def _save_success(job_id, path, result, registry, verified, *, recovered=False, committed=False):
     row = result["row"]
     simulation = dict(result["simulation"], uuid=result["uuid"])
     job = JobStore.get(job_id)
@@ -4056,25 +4144,19 @@ def _save_success(job_id, path, result, registry, *, recovered=False, committed=
 
     def save(job):
         completed = job.setdefault("completed_rows", [])
-        existing = next((old for old in completed if old.get("uuid") == entry["uuid"]), None)
-        if existing and not committed:
-            return
-        if existing:
-            item = _resolved_item(job, existing)
-            _check_completed_identity(job, item, simulation, clearing_failure=True)
-            if item.get("alpha_id") != entry["alpha_id"]:
-                raise AmbiguousSimulation("Registry result conflicts with completed alpha ID")
-            existing.update(row=row, alpha_id=entry["alpha_id"])
-        else:
-            completed.append(entry)
-        _sync_results(path, completed)
+        if any(old.get("uuid") == entry["uuid"] for old in completed):
+            raise AmbiguousSimulation("Simulation already has a completed row")
+        completed.append(entry)
+        # The manifest may also contain disputed rows retained for review.
+        _sync_results(path, [*verified, entry])
         job["result_file"] = path
-        _mark_completed(job, existing or entry)
-        if recovered and not existing:
+        _mark_completed(job, entry)
+        if recovered:
             job.setdefault("recovered_items", []).append(entry)
         _refresh_after_success(job, recovered)
 
     JobStore.mutate(job_id, save)
+    verified.append(entry)
     return entry
 
 
@@ -4131,51 +4213,56 @@ def _reconcile_candidates(job, committed):
             yield merged, conflicts, len(group) - 1
 
 
-def _repair_completed(job, path, registry, committed, buckets):
+def _repair_completed(job, path, registry, committed, buckets, *, recovered=True):
     completed = job.get("completed_rows", [])
-    if not completed:
-        return
-    repaired = []
+    # Legacy rows can identify the same platform alpha only through their links.
+    resolved = [_resolved_item(job, entry) for entry in completed]
+    references = dict(job, completed_rows=resolved)
+    repaired = list(completed)
+    verified = []
     stale = []
-    for entry in completed:
-        item = _resolved_item(job, entry)
+    for index, item in enumerate(resolved):
         uid, aid = item.get("uuid"), item.get("alpha_id")
         row = item.get("row")
         simulation = _simulation_params_by_uuid_or_alpha(job, item)
-        if uid and aid and simulation and row and len(row) == len(SIM_CSV_HEADER):
-            try:
-                has_failure = any(_same_item(f, item) for f in job.get("failed_items", []))
-                if has_failure or uid not in committed:
-                    _check_completed_identity(job, item, simulation, clearing_failure=has_failure)
-                if uid in committed:
-                    row = _committed_result(committed[uid], simulation, uid, aid, item.get("simulation_url"))["row"]
-                else:
-                    registry.record_simulation_row(row, job_id=job["id"], params=dict(simulation, uuid=uid))
-                entry = dict(entry, row=row, uuid=uid, alpha_id=aid)
-                if has_failure:
-                    stale.append(entry)
-            except AmbiguousSimulation as exc:
-                buckets["ambiguous"].append(dict(uuid=uid, reason=str(exc)))
-            except Exception as exc:
-                buckets["errors"].append(dict(uuid=uid, reason="registry_repair", error=str(exc)))
-        repaired.append(entry)
+        if not (uid and aid and simulation and row and len(row) == len(SIM_CSV_HEADER)):
+            buckets["ambiguous"].append(dict(uuid=uid, reason="Unresolved completed simulation identity"))
+            continue
+        try:
+            has_failure = any(_same_item(f, item) for f in job.get("failed_items", []))
+            _check_completed_identity(references, item, simulation)
+            if uid in committed:
+                row = _committed_result(committed[uid], simulation, uid, aid, item.get("simulation_url"))["row"]
+            else:
+                registry.record_simulation_row(row, job_id=job["id"], params=dict(simulation, uuid=uid))
+            repaired[index] = dict(completed[index], row=row, uuid=uid, alpha_id=aid)
+            verified.append(repaired[index])
+            if has_failure:
+                stale.append(repaired[index])
+        except AmbiguousSimulation as exc:
+            buckets["ambiguous"].append(dict(uuid=uid, reason=str(exc)))
+        except Exception as exc:
+            buckets["errors"].append(dict(uuid=uid, reason="registry_repair", error=str(exc)))
+    if not verified:
+        return verified
     try:
-        _sync_results(path, repaired)
+        _sync_results(path, verified)
         if stale or repaired != completed or not job.get("result_file"):
             def repair(current):
                 current.update(completed_rows=repaired, result_file=path)
-                by_uid = {entry.get("uuid"): entry for entry in repaired if entry.get("uuid")}
+                by_uid = {entry["uuid"]: entry for entry in verified}
                 if current.get("recovered_items"):
                     current["recovered_items"] = [by_uid.get(r.get("uuid"), r) for r in current["recovered_items"]]
                 for entry in stale:
                     _mark_completed(current, entry)
                 if stale:
-                    _refresh_after_success(current, recovered=True)
+                    _refresh_after_success(current, recovered=recovered)
                 else:
                     _refresh_simulation_summary(current)
             job.update(JobStore.mutate(job["id"], repair))
     except Exception as exc:
         buckets["errors"].append(dict(reason="result_repair", error=str(exc)))
+    return verified
 
 
 def simulate_reconcile(job_id: str, credentials_path: str = CREDS_PATH, progress_cb=None) -> dict:
@@ -4205,7 +4292,7 @@ def _reconcile_locked(job, credentials_path, progress_cb):
     session = None
     registry = get_registry()
     committed = registry.completed_simulations(job_id)
-    _repair_completed(job, path, registry, committed, buckets)
+    verified = _repair_completed(job, path, registry, committed, buckets)
     candidates = list(_reconcile_candidates(job, committed))
     for item, conflict, duplicates in candidates:
         report["duplicate_count"] += duplicates
@@ -4228,7 +4315,7 @@ def _reconcile_locked(job, credentials_path, progress_cb):
                 url = checked_simulation_url(url)
             if uid in committed:
                 result = _committed_result(committed[uid], simulation, uid, alpha_id, url)
-                buckets["recovered"].append(_save_success(job_id, path, result, registry,
+                buckets["recovered"].append(_save_success(job_id, path, result, registry, verified,
                                                            recovered=True, committed=True))
                 continue
             if session is None:
@@ -4264,7 +4351,7 @@ def _reconcile_locked(job, credentials_path, progress_cb):
                 raise ValueError(result["error"])
             info.update(result, alpha=code, previous_error=item.get("error"),
                         csv_appended=result["row"][13] not in old_links)
-            buckets["recovered"].append(_save_success(job_id, path, info, registry, recovered=True))
+            buckets["recovered"].append(_save_success(job_id, path, info, registry, verified, recovered=True))
         except AmbiguousSimulation as exc:
             buckets["ambiguous"].append(dict(info, reason=str(exc)))
         except Exception as exc:
@@ -4674,8 +4761,7 @@ def evolution_run(template: str, pools: Dict[str, List[str]],
     """
     Run the evolution engine and return top-k unique candidates as dicts.
 
-    Reuses the pure-Python EvolutionEngine from evolution.py without importing
-    the GUI module.  Returns list of {score, code, candidate} dicts.
+    Each result contains score, code and candidate.
     """
     placeholders = _parse_placeholders(template)
     active       = [p for p in placeholders if p in pools]
@@ -4876,6 +4962,23 @@ def _run_or_wait_for_simulation_job(job_id: str,
     return result or current
 
 
+def _claim_evolution_job(job_id, **fields):
+    """Check the pending state under the same lock as cancellation."""
+    def claim(job):
+        if job.get("type") != "evolution" or job.get("status") != "pending":
+            raise ValueError(f"Expected a pending evolution job, got {job.get('type')} ({job.get('status')}).")
+        if JobStore.is_stop_requested(job_id):
+            job.update(status="stopped", stop_reason="user")
+        else:
+            job.update(status="running", pid=os.getpid(), **fields)
+
+    try:
+        job = JobStore.mutate(job_id, claim)
+    except ValueError as exc:
+        return {"status": "error", "message": str(exc)}
+    return job or {"status": "error", "message": f"Job {job_id} not found."}
+
+
 def evolution_auto_run(template: str, pools: Dict[str, List[str]],
                        rounds: int = 3,
                        pop_size: int = 40, generations: int = 10,
@@ -4920,16 +5023,15 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
         "credentials_path": credentials_path,
         "sim_params": sim_defaults,
     })
-    JobStore.clear_stop(tracked_job_id)
-    JobStore.update(
+    job = _claim_evolution_job(
         tracked_job_id,
-        status="running",
-        pid=os.getpid(),
         progress_message=f"Auto-run starting: 0/{max(1, rounds)} rounds complete.",
         rounds_total=max(1, rounds),
         rounds_completed=0,
         history=[],
     )
+    if job["status"] != "running":
+        return job
 
     def _update_tracked_job(**kwargs):
         if tracked_job_id:
@@ -5152,13 +5254,9 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
 
 def evolution_run_job(job_id: str, progress_cb=None) -> dict:
     """Execute a queued evolution job synchronously."""
-    job = JobStore.get(job_id)
-    if job is None:
-        return {"status": "error", "message": f"Job {job_id} not found."}
-    if job["status"] not in ("pending",):
-        return {"status": "error", "message": f"Job {job_id} is already {job['status']}."}
-
-    JobStore.update(job_id, status="running", pid=os.getpid())
+    job = _claim_evolution_job(job_id)
+    if job["status"] != "running":
+        return job
     p = job["params"]
 
     def _pcb(gen, total):
@@ -5297,11 +5395,7 @@ def evolution_status(job_id: str) -> Optional[dict]:
 
 
 def evolution_stop(job_id: str) -> dict:
-    job = JobStore.get(job_id)
-    if job is None:
-        return {"status": "error", "message": f"Job {job_id} not found."}
-    JobStore.request_stop(job_id)
-    return {"status": "ok", "message": f"Stop requested for evolution job {job_id}."}
+    return _stop_job(job_id, "evolution")
 
 
 def evolution_results(job_id: str) -> Optional[dict]:

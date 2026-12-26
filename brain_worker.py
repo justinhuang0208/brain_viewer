@@ -10,9 +10,11 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Optional
 
-from job_files import atomic_text
+from job_files import atomic_text, lease
 import cli_services as svc
 import telegram_integration as tg
 
@@ -26,21 +28,47 @@ def _ensure_state_dir():
     os.makedirs(svc.CLI_STATE_DIR, exist_ok=True)
 
 
-def _is_process_running(pid: Optional[int]) -> bool:
-    if not pid:
+class PollerBusyError(RuntimeError):
+    pass
+
+
+@contextmanager
+def polling_lease():
+    """Hold the lease in the process that polls, even if its supervisor exits."""
+    runs = Path(svc.CLI_STATE_DIR, "mcp_runs")
+    runs.mkdir(parents=True, exist_ok=True)
+    with lease(runs / "poller.lock", timeout=0) as acquired:
+        if not acquired:
+            raise PollerBusyError("A Brain worker or Telegram poller is already running.")
+        yield
+
+
+def _owner_path(pid: int) -> Path:
+    return Path(WORKER_STATE_FILE).with_name(f"worker.{pid}.lock")
+
+
+def _owns_worker_lock(pid: Optional[int]) -> bool:
+    # A reused PID cannot inherit the worker's SQLite reservation. Probe with a
+    # read, so simultaneous status checks never look like a live worker.
+    if type(pid) is not int or pid <= 0:
+        return False
+    path = _owner_path(pid)
+    if not path.exists():
         return False
     try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as conn:
+            conn.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.OperationalError as exc:
+        return exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    return False
 
 
 def _load_worker_state() -> dict:
-    if not os.path.exists(WORKER_STATE_FILE):
+    try:
+        with open(WORKER_STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError):
         return {}
-    with open(WORKER_STATE_FILE, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
     return data if isinstance(data, dict) else {}
 
 
@@ -51,16 +79,13 @@ def _write_worker_state(payload: dict):
 
 
 def _clear_worker_state():
-    if os.path.exists(WORKER_STATE_FILE):
-        os.remove(WORKER_STATE_FILE)
+    Path(WORKER_STATE_FILE).unlink(missing_ok=True)
 
 
 def worker_status() -> dict:
     state = _load_worker_state()
     pid = state.get("pid")
-    running = _is_process_running(pid)
-    if state and not running:
-        _clear_worker_state()
+    running = _owns_worker_lock(pid)
     return {
         "running": running,
         "telegram": state.get("telegram", {}) if running else {"thread_alive": False},
@@ -199,6 +224,24 @@ class BrainWorker:
                 return
 
     def run_forever(self):
+        with polling_lease():
+            pid = os.getpid()
+            owner = _owner_path(pid)
+            with closing(sqlite3.connect(owner)) as conn:
+                conn.execute("BEGIN EXCLUSIVE")
+                self._state["pid"] = pid
+                try:
+                    self._run_owned()
+                finally:
+                    self._telegram_stop.set()
+                    if self._telegram_thread is not None:
+                        self._telegram_thread.join(timeout=1)
+                    _clear_worker_state()
+            owner.unlink(missing_ok=True)
+
+    def _run_owned(self):
+        signal.signal(signal.SIGTERM, self.request_stop)
+        signal.signal(signal.SIGINT, self.request_stop)
         self._state["started_at"] = datetime.datetime.now().isoformat()
         _write_worker_state(self._state)
         logging.info(
@@ -209,48 +252,38 @@ class BrainWorker:
         )
         self._start_telegram_thread()
 
-        signal.signal(signal.SIGTERM, self.request_stop)
-        signal.signal(signal.SIGINT, self.request_stop)
-
         logging.info("Brain worker started (pid=%s).", os.getpid())
         self._log_scan_summary(svc.simulate_list(), force=True)
-        try:
-            while not self._stop_requested:
-                try:
-                    self._run_pending_jobs_once()
-                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
-                    logging.exception("Simulation scan failed, will retry")
-                time.sleep(self.poll_interval)
-        finally:
-            logging.info("Brain worker stopping.")
-            self._telegram_stop.set()
-            self._telegram_thread.join(timeout=1)
-            _clear_worker_state()
+        while not self._stop_requested:
+            try:
+                self._run_pending_jobs_once()
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+                logging.exception("Simulation scan failed, will retry")
+            time.sleep(self.poll_interval)
+        logging.info("Brain worker stopping.")
 
 
 def ensure_background_worker_running(credentials_path: str = svc.CREDS_PATH,
                                      poll_interval: int = DEFAULT_POLL_INTERVAL) -> dict:
-    status = worker_status()
-    if status["running"]:
-        return status
-
-    command = [
-        sys.executable,
-        os.path.join(SCRIPT_DIR, "brain_cli.py"),
-        "--credentials",
-        credentials_path,
-        "worker",
-        "run",
-        "--poll-interval",
-        str(poll_interval),
-    ]
-    subprocess.Popen(
-        command,
-        cwd=SCRIPT_DIR,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    time.sleep(0.5)
-    return worker_status()
+    _ensure_state_dir()
+    with lease(Path(svc.CLI_STATE_DIR, "worker.start.lock")):
+        status = worker_status()
+        if status["running"]:
+            return status
+        child = subprocess.Popen(
+            [sys.executable, os.path.join(SCRIPT_DIR, "brain_cli.py"),
+             "--credentials", credentials_path, "worker", "run", "--poll-interval", str(poll_interval)],
+            cwd=SCRIPT_DIR,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        threading.Thread(target=child.wait, daemon=True).start()
+        deadline = time.monotonic() + 15
+        while child.returncode is None and time.monotonic() < deadline:
+            status = worker_status()
+            if status["running"]:
+                return status
+            time.sleep(0.05)
+        return worker_status()
