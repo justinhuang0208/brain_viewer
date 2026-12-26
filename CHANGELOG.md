@@ -10,6 +10,11 @@ Pulling into an old checkout can delete previously tracked catalogs.
 
 ### Changes
 
+- Add guided `brain-viewer init` with offline setup and optional login and catalog seeding.
+- Add `brain-viewer doctor` for local configuration, data and stdio checks. Opt in to
+  a saved-session check with `--live`. Both commands support noninteractive JSON output.
+- Keep Persona progress links out of JSON login logs and restrict saved cookie deserialization.
+
 - Package the CLI and local stdio server as `brain-viewer` and `brain-viewer-mcp`.
   Installed commands share a private data home. The checkout launchers retain their
   old default for compatibility.

@@ -189,7 +189,7 @@ def cmd_auth(args):
         result = svc.auth_complete_from_credentials(
             credentials_path=args.credentials,
             poll_interval=getattr(args, "poll_interval", 5),
-            progress_cb=_progress,
+            progress_cb=None if args.json else _progress,
         )
     else:
         _err(f"Unknown auth sub-command: {sub}")
@@ -1129,7 +1129,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="brain_cli",
         description="WorldQuant Brain Toolbox CLI — AI-agent friendly interface.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Global flags (usable anywhere): --json  --credentials FILE. Copy old data: brain-viewer migrate --from PATH",
+        epilog=("Setup commands: init [--offline | --login --refresh], doctor [--live], "
+                "migrate --from PATH [--backup]. Run each with --help for details.\n"
+                "Group flags: --json  --credentials FILE"),
     )
 
     sub_root = root.add_subparsers(dest="group", metavar="<group>")

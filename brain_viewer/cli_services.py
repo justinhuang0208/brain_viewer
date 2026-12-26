@@ -1252,10 +1252,13 @@ def datasets_refresh(datasets_dir: str = DATASETS_DIR,
                      universes: Optional[List[str]] = None,
                      dataset_id: Optional[str] = None,
                      max_datasets: Optional[int] = None,
-                     progress_cb=None, incremental=False) -> dict:
+                     progress_cb=None, incremental=False, *, session=None) -> dict:
     """Fetch all dataset field metadata from WQ Brain API and save locally."""
     try:
-        session, kind, detail = get_session_for_request(credentials_path)
+        if session is None:
+            session, kind, detail = get_session_for_request(credentials_path)
+        else:
+            kind = detail = None
     except FileNotFoundError:
         return {"status": "error", "message": f"Credentials file not found: {credentials_path}"}
     except Exception as exc:
@@ -1729,10 +1732,13 @@ def operators_list(operators_dir: str = OPERATORS_DIR) -> List[dict]:
 def operators_refresh(operators_dir: str = OPERATORS_DIR,
                       credentials_path: str = CREDS_PATH,
                       include_docs: bool = True,
-                      progress_cb=None) -> dict:
+                      progress_cb=None, *, session=None) -> dict:
     """Fetch WQ Brain operator metadata and optional detailed docs."""
     try:
-        session, kind, detail = get_session_for_request(credentials_path)
+        if session is None:
+            session, kind, detail = get_session_for_request(credentials_path)
+        else:
+            kind = detail = None
     except FileNotFoundError:
         return {"status": "error", "message": f"Credentials file not found: {credentials_path}"}
     except Exception as exc:

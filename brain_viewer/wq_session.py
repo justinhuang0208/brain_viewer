@@ -154,9 +154,15 @@ def save_pending_persona_session(session: requests.Session, persona_url: str,
     return True
 
 
+class _CookieReader(pickle.Unpickler):
+    """Saved cookies are plain string pairs and never need Python globals."""
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError("Unexpected object in session cookies.")
+
+
 def _read_cookies(path):
     with open(path, "rb") as fh:
-        data = pickle.load(fh)
+        data = _CookieReader(fh).load()
     if not isinstance(data, dict) or not all(
         isinstance(name, str) and name and isinstance(value, str) for name, value in data.items()
     ):

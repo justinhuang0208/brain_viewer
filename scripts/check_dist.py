@@ -27,7 +27,7 @@ stem = project["name"].replace("-", "_") + "-" + version
 info = stem + ".dist-info/"
 sources = {"brain_viewer/" + module + ".py" for module in (
     "__init__", "alpha_registry", "brain_cli", "brain_mcp", "brain_mcp_runs", "brain_worker",
-    "cli_services", "entry", "job_files", "migration", "paths", "telegram_integration", "wq_session")}
+    "cli_services", "entry", "job_files", "migration", "onboarding", "paths", "telegram_integration", "wq_session")}
 dist = root / "dist"
 assert {p.name for p in dist.iterdir()} == {stem + "-py3-none-any.whl", stem + ".tar.gz"}
 with zipfile.ZipFile(dist / (stem + "-py3-none-any.whl")) as wheel:

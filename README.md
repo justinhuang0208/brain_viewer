@@ -4,9 +4,9 @@
 
 Brain Viewer (`brain_viewer`) connects coding agents such as Codex, Claude Code, and Pi Agent to WorldQuant BRAIN through a local Model Context Protocol (MCP) server. You can also run the same research workflows from the standalone Python CLI.
 
-The CLI includes 11 command groups, and the MCP server exposes 42 tools for exploring datasets, validating FASTEXPR formulas, running simulations, and analyzing results.
+The CLI includes 11 command groups plus `init`, `doctor` and `migrate`, and the MCP server exposes 42 tools for exploring datasets, validating FASTEXPR formulas, running simulations, and analyzing results.
 
-[First use](#first-run-without-an-account) · [Upgrade safely](#local-storage-and-upgrades) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) · [Dependency licenses](THIRD_PARTY.md)
+[Setup and diagnostics](#setup-and-diagnostics) · [First use](#first-run-without-an-account) · [Upgrade safely](#local-storage-and-upgrades) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) · [Dependency licenses](THIRD_PARTY.md)
 
 ## Key features
 
@@ -85,10 +85,59 @@ After the official PyPI release, use `uvx brain-viewer-mcp@0.3.0` or install
 `uv tool install brain-viewer-mcp==0.3.0` for persistent workers. Verify the publisher
 before using a public package. Stop workers before upgrading or clearing uv caches.
 
+### Setup and diagnostics
+
+**Upgrading from a checkout?** [Migrate first](#local-storage-and-upgrades).
+Migration needs an empty destination. For a new install use the commands below after
+installing the package. In a preview checkout use `.venv/bin/brain-viewer` instead of
+`brain-viewer` or activate the virtual environment.
+
+```bash
+brain-viewer init
+brain-viewer doctor
+```
+
+In a private terminal, `init` creates local directories and asks before contacting BRAIN.
+Choose no to work offline. When signing in for the first time, you can choose to store
+your email and password in plaintext in a private `credentials.json` (0600).
+The password prompt hides input. Complete any Persona challenge in the browser.
+Keep verification URLs private. Existing credentials and catalogs are preserved.
+A successful login can update session files. The account must already have permission
+to use the requested API endpoints.
+
+| Command | Effect |
+|---|---|
+| `brain-viewer init --offline` | Create missing local directories without prompts or account access. Safe to repeat. |
+| `brain-viewer init --login` | Request login. With JSON output or no terminal, supply credentials.json first and complete any pending Persona challenge with `brain-viewer auth login` in a private terminal. |
+| `brain-viewer init --refresh` | Use saved cookies to populate missing operator metadata and a single dataset scope. Does not request a new login. |
+| `brain-viewer doctor` | Check Python, dependencies, local file permissions, cache state, SQLite health and the MCP workspace. Start an isolated stdio server, initialize and list tools. |
+| `brain-viewer doctor --live` | Also send one `OPTIONS /simulations` request using saved cookies. No login, redirects, worker, simulation submission or catalog refresh. |
+
+For example, if authorized to read the following scope:
+
+```bash
+brain-viewer init --login --refresh --dataset-id pv1 --region USA --delay 1 --universe TOP3000
+brain-viewer doctor --live --json
+```
+
+These are the default seed settings. A local CSV catalog or existing dataset database
+prevents seeding over local data. Use the regular refresh commands to update existing
+catalogs. For an unavailable scope, check account permissions before choosing another.
+
+Both commands support `--json` without prompts. Noninteractive `init` stays local unless
+`--login` or `--refresh` is explicit. Exit 0 means no errors, with optional warnings.
+Exit 1 means a requested step failed. `doctor` leaves the selected home untouched.
+Missing credentials and empty catalogs are expected for offline use. A database with
+a WAL or rollback journal is skipped until writers close. `saved_unverified` only means
+a session file exists. `accessible` confirms the simulation options endpoint alone.
+Check `expired`, `denied` and `rate_limited` separately. A successful probe does not
+guarantee data entitlements, submission privileges or quota. The stdio check exercises
+the current Python environment independently of your client's configuration.
+
 ### First run without an account
 
 From the preview checkout, install the local package in a new environment. Skip this
-example if you are upgrading an existing installation and follow the next section.
+example if you are upgrading an existing installation and follow the migration section.
 The build and dependency installation need network access. The checks use an empty
 temporary home and make no BRAIN requests.
 
@@ -97,6 +146,8 @@ uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python .
 (
   export BRAIN_VIEWER_HOME="$(mktemp -d)"
+  .venv/bin/brain-viewer init --offline --json
+  .venv/bin/brain-viewer doctor --json
   .venv/bin/brain-viewer auth login-status --json
   .venv/bin/brain-viewer datasets list --json
   .venv/bin/brain-viewer operators list --json
@@ -104,7 +155,7 @@ uv pip install --python .venv/bin/python .
 )
 ```
 
-Expect `not_logged_in`, two empty lists and `data.valid=true`. Missing catalogs are
+Expect setup success, offline warnings, `not_logged_in`, two empty lists and `data.valid=true`. Missing catalogs are
 normal on first use. For installed commands use the absolute path to
 `.venv/bin/brain-viewer-mcp` as the stdio command with no arguments. Both installed
 commands use the same home. The temporary setting above ends with the subshell.

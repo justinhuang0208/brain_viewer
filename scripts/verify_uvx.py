@@ -23,6 +23,15 @@ async def main():
         env.update(BRAIN_VIEWER_HOME=str(home), OPENBLAS_NUM_THREADS="1")
         args = ["--from", str(wheel)]
         cli = ["uvx", *args, "brain-viewer"]
+        fresh = root / "fresh"
+        isolated = dict(env, BRAIN_VIEWER_HOME=str(fresh))
+        for command in (["init", "--offline"], ["doctor"]):
+            output = subprocess.check_output([*cli, *command, "--json"], cwd=root, env=isolated, timeout=90)
+            result = json.loads(output)
+            assert result["ok"], result
+        assert result["data"]["api"] == "not_checked" and result["data"]["mcp_tools"] == 42
+        assert not (fresh / "credentials.json").exists()
+        print("uvx init and doctor verified offline")
         subprocess.run([*cli, "migrate", "--from", str(old)], cwd=root, env=env, check=True)
         out = subprocess.check_output([*cli, "simulate", "validate-params", "--code", "rank(volume)",
                                        "--json"], cwd=root, env=env)
