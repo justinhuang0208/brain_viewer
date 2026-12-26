@@ -72,10 +72,21 @@ async def verify(report, live):
         if not os.environ.get("BRAIN_TEST_SERVER"):
             shutil.copytree(ROOT / "brain_viewer", root / "brain_viewer")
             shutil.copyfile(ROOT / "brain_mcp.py", root / "brain_mcp.py")
-        shutil.copytree(ROOT / "operators", root / "operators")
+        # These deliberately fictional entries are independent of login state and local caches.
+        docs = root / "operators/docs"
+        docs.mkdir(parents=True)
+        (root / "operators/operators.json").write_text(json.dumps([{
+            "name": "fixture_shift", "category": "Example", "definition": "fixture_shift(x)",
+            "description": "Move a toy counter forward by one.", "scope": ["DEMO"]
+        }]), encoding="utf-8")
+        (docs / "fixture_shift.json").write_text(
+            json.dumps({"example": "fixture_shift(2) = 3"}), encoding="utf-8")
         (root / "datasets").mkdir()
         (root / "data").mkdir()
-        shutil.copyfile(ROOT / "datasets/analyst10_fields_formatted.csv", root / "datasets/analyst10_fields_formatted.csv")
+        (root / "datasets/toy_fields_formatted.csv").write_text(
+            "Field,Description,Type,Coverage,Users,Alphas\n"
+            "toy_counter,Counter in a fictional game,MATRIX,90%,4,3\n"
+            "toy_steps,Steps in a fictional game,VECTOR,80%,2,1\n", encoding="utf-8")
         (root / "datasets/scoped_fields_formatted.csv").write_text(
             "Field,Region,Delay,Universe\nclose,USA,0,TOP500\nopen,ASI,1,TOP100\n")
         csv_data = ("code,passed,sharpe,fitness,turnover,universe,neutralization\n"
@@ -120,20 +131,23 @@ async def verify(report, live):
             assert (await call("auth_status"))["data"]["status"] == "not_logged_in"
             await call("auth_login", action="complete", expect_error=True)
             catalog = await call("datasets_list")
-            assert any(row["dataset_id"] == "analyst10" for row in catalog["data"])
-            rows = (await call("datasets_show", dataset_id="analyst10", limit=1))["data"]["rows"]
+            assert any(row["dataset_id"] == "toy" for row in catalog["data"])
+            rows = (await call("datasets_show", dataset_id="toy", limit=1))["data"]["rows"]
             field = rows[0]["Field"]
+            assert field in {"toy_counter", "toy_steps"}
             assert (await call("datasets_search", query=field, limit=1))["data"]
             assert (await call("datasets_scopes"))["cache_backend"] == "legacy_csv"
-            exported = (await call("datasets_export_fields", dataset_id="analyst10", output="fields.csv"))["data"]
+            exported = (await call("datasets_export_fields", dataset_id="toy", output="fields.csv"))["data"]
             assert Path(exported["output"]).is_file()
             scope = dict(dataset_id="scoped", region="USA", delay=0)
             scoped = (await call("datasets_show", **scope))["data"]["rows"]
             assert [row["Field"] for row in scoped] == ["close"]
             assert (await call("datasets_export_fields", **scope, output="scoped.csv"))["data"]["rows"] == 1
             await call("operators_search", limit=101, expect_error=True)
-            assert (await call("operators_search", query="ts_rank"))["data"]
-            assert (await call("operators_show", name="ts_rank"))["data"]["name"] == "ts_rank"
+            assert (await call("operators_search", query="fixture_shift"))["data"]
+            operator = (await call("operators_show", name="fixture_shift"))["data"]
+            assert operator["name"] == "fixture_shift"
+            assert operator["doc"]["example"] == "fixture_shift(2) = 3"
             await call("templates_save", name="[Default] Basic rank", code="x", expect_error=True)
             await call("templates_save", name="verify", code="rank({field})")
             assert (await call("templates_list"))["total"] > 0

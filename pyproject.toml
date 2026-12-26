@@ -7,6 +7,8 @@ name = "brain-viewer-mcp"
 version = "0.3.0"
 description = "Local MCP server and Python CLI for WorldQuant BRAIN alpha research"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["mcp==1.30.0", "pandas>=2", "requests>=2.31", "python-dotenv>=1", "pydantic>=2"]
 classifiers = ["Operating System :: POSIX", "Operating System :: MacOS"]
@@ -27,4 +29,4 @@ only-packages = true
 include = ["/brain_viewer/*.py"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/brain_viewer/*.py", "/README.md", "/pyproject.toml"]
+include = ["/brain_viewer/*.py", "/README.md", "/LICENSE", "/pyproject.toml"]

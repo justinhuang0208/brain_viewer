@@ -2,13 +2,15 @@ name: MCP release checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'codex/brain-viewer-pypi-0.3.0']
     paths:
       - 'server.json'
       - 'pyproject.toml'
       - '.github/workflows/mcp-release-checks.yml'
       - '**.py'
       - 'README.md'
+      - 'LICENSE'
+      - '.gitignore'
       - 'operators/**'
       - 'datasets/**'
   workflow_dispatch:
@@ -19,16 +21,30 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
       OPENBLAS_NUM_THREADS: "1"
       BRAIN_VIEWER_HOME: ${{ github.workspace }}/.brain_cli/test-home
     steps:
       - uses: actions/checkout@v4
+      - name: Reject tracked platform caches
+        run: |
+          if git ls-files -- datasets/ operators/ custom_datasets/ | grep .; then
+            echo "Keep local catalogs out of Git."
+            exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Record operating system and Python architecture
+        run: |
+          uname -sm
+          python -c 'import platform; print(platform.platform(), platform.machine(), platform.python_version())'
       - name: Install CLI and MCP test dependencies
         run: python -m pip install build uv jsonschema pandas requests python-dotenv 'mcp==1.30.0'
       - name: Build and audit distributions
@@ -61,6 +77,7 @@ jobs:
       - name: Test installed wheel over stdio
         run: BRAIN_TEST_SERVER="$RUNNER_TEMP/wheeltest/bin/brain-viewer-mcp" python scripts/verify_mcp.py --report wheel-verification.json
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
         with:
           name: distributions
           path: dist/
@@ -69,6 +86,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mcp-verification
+          name: mcp-verification-${{ matrix.os }}
           path: "*-verification.json"
           if-no-files-found: ignore

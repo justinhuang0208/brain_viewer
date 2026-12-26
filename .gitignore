@@ -3,7 +3,10 @@ credentials.json
 data
 alphas
 *.db
-datasets/datasets.sqlite*
+# Account-specific platform caches stay outside source distributions.
+/datasets/
+/operators/
+/custom_datasets/
 templates
 .cursor/rules/structure.mdc
 .env
