@@ -24,10 +24,6 @@ DEFAULT_POLL_INTERVAL = 3
 SCAN_SUMMARY_INTERVAL_SECONDS = 30
 
 
-def _ensure_state_dir():
-    os.makedirs(svc.CLI_STATE_DIR, exist_ok=True)
-
-
 class PollerBusyError(RuntimeError):
     pass
 
@@ -73,7 +69,6 @@ def _load_worker_state() -> dict:
 
 
 def _write_worker_state(payload: dict):
-    _ensure_state_dir()
     with atomic_text(WORKER_STATE_FILE) as fh:
         json.dump(payload, fh, ensure_ascii=False, indent=2)
 
@@ -154,25 +149,19 @@ class BrainWorker:
                                                   name="brain-telegram-worker", daemon=True)
         self._telegram_thread.start()
 
-    def _next_pending_simulation_job(self, jobs: list[dict]) -> Optional[dict]:
-        if any(job.get("status") == "running" for job in jobs):
-            return None
+    def _scan_pending_jobs(self, *, force: bool = False) -> list[dict]:
+        jobs = svc.simulate_list()
         pending_jobs = [
             job for job in jobs
             if job.get("status") == "pending"
             and svc._simulation_job_executor(job) == "worker"
         ]
         pending_jobs.sort(key=lambda job: str(job.get("created_at", "")))
-        return pending_jobs[0] if pending_jobs else None
+        self._log_scan_summary(jobs, pending_jobs, force=force)
+        return [] if any(job.get("status") == "running" for job in jobs) else pending_jobs
 
-    def _log_scan_summary(self, jobs: list[dict], *, force: bool = False):
+    def _log_scan_summary(self, jobs: list[dict], pending_jobs: list[dict], *, force: bool):
         counts = _status_counts(jobs)
-        pending_jobs = [
-            job for job in jobs
-            if job.get("status") == "pending"
-            and svc._simulation_job_executor(job) == "worker"
-        ]
-        pending_jobs.sort(key=lambda job: str(job.get("created_at", "")))
         pending_ids = tuple(job.get("id") for job in pending_jobs)
         running_ids = tuple(job.get("id") for job in jobs if job.get("status") == "running")
         signature = (tuple(sorted(counts.items())), pending_ids[:3], running_ids[:3])
@@ -202,9 +191,7 @@ class BrainWorker:
         cleanup = svc.simulate_cleanup_stale(resume=True)
         if cleanup.get("cleaned_count"):
             logging.info("Cleaned stale simulation jobs: %s", cleanup.get("cleaned"))
-        jobs = svc.simulate_list()
-        self._log_scan_summary(jobs)
-        while (job := self._next_pending_simulation_job(jobs)) is not None:
+        for job in self._scan_pending_jobs():
             job_id = job["id"]
             logging.info("Worker picked pending simulation job %s", job_id)
             try:
@@ -218,7 +205,6 @@ class BrainWorker:
                 if result["status"] not in ("needs_reconcile", "error"):
                     return
                 logging.warning("Skipped job %s: %s", job_id, result.get("error") or result.get("message"))
-            jobs.remove(job)
             # A competing worker may have won the claim since the initial snapshot.
             if any(j.get("status") == "running" for j in svc.simulate_list()):
                 return
@@ -253,7 +239,7 @@ class BrainWorker:
         self._start_telegram_thread()
 
         logging.info("Brain worker started (pid=%s).", os.getpid())
-        self._log_scan_summary(svc.simulate_list(), force=True)
+        self._scan_pending_jobs(force=True)
         while not self._stop_requested:
             try:
                 self._run_pending_jobs_once()
@@ -265,7 +251,7 @@ class BrainWorker:
 
 def ensure_background_worker_running(credentials_path: str = svc.CREDS_PATH,
                                      poll_interval: int = DEFAULT_POLL_INTERVAL) -> dict:
-    _ensure_state_dir()
+    os.makedirs(svc.CLI_STATE_DIR, exist_ok=True)
     with lease(Path(svc.CLI_STATE_DIR, "worker.start.lock")):
         status = worker_status()
         if status["running"]:

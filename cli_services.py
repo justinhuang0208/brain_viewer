@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import sqlite3
 import sys
@@ -254,7 +255,7 @@ def _simulation_job_executor(job: dict) -> str:
     return str(executor or "worker")
 
 
-def _sleep_with_stop(stop_flag, seconds: float) -> bool:
+def _sleep_with_stop(stop_flag, seconds: float, *, check_interval: float = 30) -> bool:
     deadline = time.monotonic() + max(float(seconds), 0.0)
     while True:
         if stop_flag.check():
@@ -262,7 +263,7 @@ def _sleep_with_stop(stop_flag, seconds: float) -> bool:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return True
-        time.sleep(min(30, remaining))
+        time.sleep(min(check_interval, remaining))
 
 
 class AmbiguousSimulation(ValueError):
@@ -423,32 +424,6 @@ def _notify_login_issue(reason: str, detail: str = "", cooldown_key: str = "auth
         send_login_issue_notification(reason, detail=detail, cooldown_key=cooldown_key)
     except Exception as exc:
         logging.warning("Unable to send Telegram auth notification: %s", exc)
-
-
-def _request_interactive_session_refresh(credentials_path: str,
-                                         *,
-                                         reason: str,
-                                         response: Optional[requests.Response] = None,
-                                         session: Optional[requests.Session] = None,
-                                         persona_url: Optional[str] = None) -> dict:
-    try:
-        from telegram_integration import request_session_refresh
-
-        return request_session_refresh(
-            credentials_path,
-            reason=reason,
-            response=response,
-            session=session,
-            persona_url=persona_url,
-        )
-    except Exception as exc:
-        logging.warning("Unable to start Telegram session refresh flow: %s", exc)
-        _notify_login_issue(
-            reason,
-            detail="Use Telegram /refresh or run python brain_cli.py auth login to refresh the WQ session.",
-            cooldown_key="interactive-session-refresh-fallback",
-        )
-        return {"status": "notification_failed", "message": str(exc)}
 
 
 def _short_alpha(text: Any, limit: int = 500) -> str:
@@ -721,13 +696,7 @@ class JobStore:
 
     @staticmethod
     def update(job_id: str, **kwargs):
-        with _JOB_STORE_LOCK, lease(Path(JOBS_DIR, ".writes")):
-            job = JobStore.get(job_id)
-            if job is None:
-                return
-            job.update(kwargs)
-            job["updated_at"] = datetime.datetime.now().isoformat()
-            JobStore._write(job_id, job)
+        JobStore.mutate(job_id, lambda job: job.update(kwargs))
 
     @staticmethod
     def mutate(job_id: str, mutator):
@@ -1988,7 +1957,6 @@ def templates_save(name: str, code: str, description: str = "",
     if name in DEFAULT_TEMPLATES:
         return {"status": "error", "message": "Cannot overwrite a default template."}
     os.makedirs(templates_dir, exist_ok=True)
-    # Check if it already exists (update)
     if os.path.isdir(templates_dir):
         for fn in os.listdir(templates_dir):
             if fn.endswith(".json"):
@@ -2005,7 +1973,6 @@ def templates_save(name: str, code: str, description: str = "",
                         return {"status": "updated", "name": name, "file": fn}
                 except Exception:
                     pass
-    # New template
     ts   = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     fn   = f"{_sanitize_filename(name)}_{ts}.json"
     fp   = os.path.join(templates_dir, fn)
@@ -2044,7 +2011,7 @@ def templates_placeholders(name: str, templates_dir: str = TEMPLATES_DIR) -> dic
     t = templates_show(name, templates_dir)
     if t is None:
         return {"status": "error", "message": f"Template '{name}' not found."}
-    placeholders = list(dict.fromkeys(re.findall(r'\{(\w+)\}', t["code"])))
+    placeholders = _parse_placeholders(t["code"])
     return {"name": name, "placeholders": placeholders}
 
 
@@ -2057,54 +2024,40 @@ def _eliminate_dead_code(code: str) -> str:
     _assign_pat = re.compile(r'^\s*([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$')
     _ident_pat  = re.compile(r'\b([A-Za-z_]\w*)\b')
 
-    lines      = code.split('\n')
-    stripped   = [(i, ln.rstrip()) for i, ln in enumerate(lines)]
-    non_empty  = [(i, ln) for i, ln in stripped if ln.strip()]
-
-    if not non_empty:
-        return code
-
-    assignments: dict = {}
-    for orig_idx, ln in non_empty:
+    lines = code.split('\n')
+    assignments = {}
+    used_vars = set()
+    has_output_expr = False
+    for index, line in enumerate(lines):
+        line = line.rstrip()
+        if not line:
+            continue
         # A line can be removed only when it contains one complete statement.
-        if ";" in ln.removesuffix(";") or not _balanced_delimiters(ln)["ok"]:
+        if ";" in line.removesuffix(";") or not _balanced_delimiters(line)["ok"]:
             return code
-        m = _assign_pat.match(ln)
-        if m:
-            if m.group(1) in assignments:
-                return code
-            assignments[m.group(1)] = (orig_idx, ln)
+        match = _assign_pat.match(line)
+        if not match:
+            used_vars.update(_ident_pat.findall(line))
+            has_output_expr = True
+            continue
+        name, expression = match.groups()
+        if name in assignments:
+            return code
+        assignments[name] = (index, expression)
 
     if not assignments:
         return code
+    if not has_output_expr:
+        used_vars.add(next(reversed(assignments)))
 
-    def refs(text: str) -> set:
-        return set(_ident_pat.findall(text))
-
-    used_vars: set = set()
-    has_output_expr = False
-    for _, ln in non_empty:
-        if not _assign_pat.match(ln):
-            used_vars |= refs(ln)
-            has_output_expr = True
-
-    if not has_output_expr and non_empty:
-        last_m = _assign_pat.match(non_empty[-1][1])
-        if last_m:
-            used_vars.add(last_m.group(1))
-
-    changed = True
-    while changed:
-        changed = False
-        for var, (_, ln) in assignments.items():
-            if var in used_vars:
-                m = _assign_pat.match(ln)
-                if m:
-                    new = refs(m.group(2)) - {var}
-                    before = len(used_vars)
-                    used_vars |= new
-                    if len(used_vars) > before:
-                        changed = True
+    pending = list(used_vars)
+    while pending:
+        name = pending.pop()
+        if name in assignments:
+            _, expression = assignments[name]
+            dependencies = set(_ident_pat.findall(expression)) - used_vars
+            used_vars.update(dependencies)
+            pending.extend(dependencies)
 
     dead_indices = {
         orig_idx for var, (orig_idx, _) in assignments.items() if var not in used_vars
@@ -2121,24 +2074,20 @@ def generate_preview(template: str, pools: Dict[str, List[str]],
 
     Returns list of dicts with keys: code, candidate (placeholder map), index.
     """
-    placeholders = list(dict.fromkeys(re.findall(r'\{(\w+)\}', template)))
+    placeholders = _parse_placeholders(template)
     active       = [p for p in placeholders if p in pools]
     if not active:
-        # Template has no active placeholders — render as-is
         code = _eliminate_dead_code(template) if eliminate_dead else template
         return [{"index": 0, "code": code, "candidate": {}}]
 
     all_combos = list(itertools.product(*[pools[p] for p in active]))
     if len(all_combos) > limit:
-        import random
         all_combos = random.sample(all_combos, limit)
 
     results = []
     for i, combo in enumerate(all_combos):
         candidate = dict(zip(active, combo))
-        code      = template
-        for k, v in candidate.items():
-            code = code.replace(f'{{{k}}}', str(v))
+        code = _render_candidate(template, candidate)
         if eliminate_dead:
             code = _eliminate_dead_code(code)
         results.append({"index": i, "code": code, "candidate": candidate})
@@ -2397,17 +2346,11 @@ class CLISimulationSession(BrainSession):
         self._csv_file   = output_csv or os.path.join(
             DATA_DIR, f"{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
         )
-        self._log_file   = self._csv_file.replace(".csv", ".log")
         self.login_expired = False
         self._load_latest_simulation_quota()
 
         if existing_session is not None:
-            self.__dict__.update({k: v for k, v in existing_session.__dict__.items()
-                                   if not k.startswith("_") or k in ("_cookies",)})
-            self.cookies = requests.cookies.cookiejar_from_dict(
-                requests.utils.dict_from_cookiejar(existing_session.cookies))
-            self.headers = existing_session.headers.copy()
-            self.auth    = getattr(existing_session, "auth", None)
+            self._adopt_session(existing_session)
         elif not self._stop_flag.check():
             self._login(credentials_path)
 
@@ -2415,12 +2358,7 @@ class CLISimulationSession(BrainSession):
         try:
             session, kind, detail = get_session_for_request(credentials_path)
             if kind is None and session is not None:
-                self.__dict__.update({k: v for k, v in session.__dict__.items()
-                                       if not k.startswith("_") or k in ("_cookies",)})
-                self.cookies = requests.cookies.cookiejar_from_dict(
-                    requests.utils.dict_from_cookiejar(session.cookies))
-                self.headers = session.headers.copy()
-                self.auth = getattr(session, "auth", None)
+                self._adopt_session(session)
                 return
             if kind == "persona":
                 self._emit(f"Persona verification required: {detail}")
@@ -2663,14 +2601,7 @@ class CLISimulationSession(BrainSession):
         if self._job_id:
             JobStore.update(self._job_id, progress_message=message)
 
-        deadline = time.monotonic() + wait_seconds
-        while True:
-            if self._stop_flag.check():
-                return False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return True
-            time.sleep(min(30, remaining))
+        return _sleep_with_stop(self._stop_flag, wait_seconds)
 
     def _wait_for_submit_pace_locked(self) -> bool:
         if self._last_simulation_submit_at is None:
@@ -2686,14 +2617,7 @@ class CLISimulationSession(BrainSession):
         if self._job_id:
             JobStore.update(self._job_id, progress_message=message)
 
-        deadline = time.monotonic() + wait_seconds
-        while True:
-            if self._stop_flag.check():
-                return False
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return True
-            time.sleep(min(1.0, remaining))
+        return _sleep_with_stop(self._stop_flag, wait_seconds, check_interval=1.0)
 
     def _alpha_row_from_payload(self, alpha_id: str, simulation: dict, payload: dict) -> list:
         alpha          = simulation.get("code", "").strip()
@@ -3059,6 +2983,18 @@ class CLISimulationSession(BrainSession):
             job = JobStore.get(self._job_id) or {}
             return bool(job.get("auth_waiting"))
 
+        def _poll_failure(message: str, *, simulation_url: Optional[str] = None) -> dict:
+            _pause_active_timer()
+            self._record_poll_state(
+                row_uuid,
+                alpha,
+                simulation_url=simulation_url,
+                state="failed",
+                error=message,
+                **_active_fields("stopped"),
+            )
+            return self._result_with_state(row_uuid, {"uuid": row_uuid, "error": message, "alpha": alpha})
+
         def _timeout_result() -> dict:
             elapsed = _pause_active_timer()
             message = (
@@ -3133,8 +3069,6 @@ class CLISimulationSession(BrainSession):
                 return dict(failure, uuid=row_uuid, alpha=alpha)
         _start_active_timer()
 
-        # Poll for completion
-        alpha_link = None
         transient_poll_errors = saved.get("attempt_count", 0) if saved.get("state") == "poll_retry" else 0
         while True:
             if self._stop_flag.check():
@@ -3232,26 +3166,10 @@ class CLISimulationSession(BrainSession):
                 )
                 if status in SIMULATION_ERROR_STATUSES:
                     message = rj.get("message") or f"Simulation ended with status {status}."
-                    _pause_active_timer()
-                    self._record_poll_state(
-                        row_uuid,
-                        alpha,
-                        state="failed",
-                        error=message,
-                        **_active_fields("stopped"),
-                    )
-                    return self._result_with_state(row_uuid, {"uuid": row_uuid, "error": message, "alpha": alpha})
+                    return _poll_failure(message)
                 if status in SIMULATION_DONE_STATUSES:
                     message = f"Simulation ended with status {status} but no alpha id was returned."
-                    _pause_active_timer()
-                    self._record_poll_state(
-                        row_uuid,
-                        alpha,
-                        state="failed",
-                        error=message,
-                        **_active_fields("stopped"),
-                    )
-                    return self._result_with_state(row_uuid, {"uuid": row_uuid, "error": message, "alpha": alpha})
+                    return _poll_failure(message)
                 self._emit(f"  Progress {int(100 * progress)}% — {alpha[:30]}")
                 wait_seconds = _retry_after_seconds(r.headers)
             except requests.exceptions.HTTPError as exc:
@@ -3273,16 +3191,7 @@ class CLISimulationSession(BrainSession):
                     if sleep_state == "timeout":
                         return _timeout_result()
                     continue
-                _pause_active_timer()
-                self._record_poll_state(
-                    row_uuid,
-                    alpha,
-                    simulation_url=nxt,
-                    state="failed",
-                    error=str(exc),
-                    **_active_fields("stopped"),
-                )
-                return self._result_with_state(row_uuid, {"uuid": row_uuid, "error": str(exc), "alpha": alpha})
+                return _poll_failure(str(exc), simulation_url=nxt)
             except (requests.Timeout, requests.ConnectionError):
                 transient_poll_errors += 1
                 wait_seconds = min(2 ** min(transient_poll_errors, 6), SIMULATION_POLL_BACKOFF_MAX_SECONDS)
@@ -3290,16 +3199,7 @@ class CLISimulationSession(BrainSession):
             except AmbiguousSimulation:
                 raise
             except Exception as exc:
-                _pause_active_timer()
-                self._record_poll_state(
-                    row_uuid,
-                    alpha,
-                    simulation_url=nxt,
-                    state="failed",
-                    error=str(exc),
-                    **_active_fields("stopped"),
-                )
-                return self._result_with_state(row_uuid, {"uuid": row_uuid, "error": str(exc), "alpha": alpha})
+                return _poll_failure(str(exc), simulation_url=nxt)
 
             sleep_state = _sleep_while_active(wait_seconds)
             if sleep_state == "stopped":
@@ -3307,7 +3207,6 @@ class CLISimulationSession(BrainSession):
             if sleep_state == "timeout":
                 return _timeout_result()
 
-        # Fetch alpha details
         result = self._fetch_alpha_row(alpha_link, simulation, row_uuid=row_uuid, simulation_url=nxt)
         return self._result_with_state(row_uuid, result) if result is not None else None
 
@@ -4775,9 +4674,7 @@ def evolution_run(template: str, pools: Dict[str, List[str]],
     known_rf    = dict(known_real_fitness or {})
 
     def _random_cand():
-        return {p: __import__("random").choice(pools[p]) for p in active}
-
-    import random
+        return {p: random.choice(pools[p]) for p in active}
 
     def _initial_pop():
         all_combos = list(itertools.product(*[pools[p] for p in active]))
@@ -4818,7 +4715,6 @@ def evolution_run(template: str, pools: Dict[str, List[str]],
                 mutant[ph] = random.choice(pools[ph])
         return mutant
 
-    # Build population
     if seed_population:
         population = [
             {p: c[p] for p in active}
@@ -4833,17 +4729,11 @@ def evolution_run(template: str, pools: Dict[str, List[str]],
     for gen in range(generations):
         scored  = _score_pop(population)
         parents = [c for _, c in scored[:parent_num]]
-        kids    = []
-        attempts = 0
-        while len(kids) < pop_size - len(parents) and attempts < pop_size * 20:
-            if len(parents) < 2:
-                child = _mutate(parents[0])
-            else:
-                p1, p2 = random.sample(parents, 2)
-                child  = _mutate(_crossover(p1, p2))
-            kids.append(child)
-            attempts += 1
-        population = (parents + kids)[:pop_size]
+        kids = []
+        for _ in range(pop_size - len(parents)):
+            p1, p2 = random.sample(parents, 2)
+            kids.append(_mutate(_crossover(p1, p2)))
+        population = parents + kids
         if progress_cb:
             progress_cb(gen + 1, generations)
 
@@ -5033,10 +4923,6 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
     if job["status"] != "running":
         return job
 
-    def _update_tracked_job(**kwargs):
-        if tracked_job_id:
-            JobStore.update(tracked_job_id, **kwargs)
-
     try:
         for round_idx in range(1, max(1, rounds) + 1):
             if JobStore.is_stop_requested(tracked_job_id):
@@ -5046,7 +4932,8 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
 
             if progress_cb:
                 progress_cb(f"[auto-run] Evolution round {round_idx}/{rounds}")
-            _update_tracked_job(
+            JobStore.update(
+                tracked_job_id,
                 progress_message=f"Auto-run round {round_idx}/{max(1, rounds)}: evolving candidates.",
                 current_round=round_idx,
                 current_phase="evolution",
@@ -5057,7 +4944,8 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
             def _evolution_progress(gen, total):
                 if progress_cb:
                     progress_cb(f"[auto-run] round {round_idx}: generation {gen}/{total}")
-                _update_tracked_job(
+                JobStore.update(
+                    tracked_job_id,
                     progress_message=(
                         f"Auto-run round {round_idx}/{max(1, rounds)}: "
                         f"generation {gen}/{total}."
@@ -5110,7 +4998,8 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
             )
             if progress_cb:
                 progress_cb(f"[auto-run] round {round_idx}: simulate job {sim_job_id}")
-            _update_tracked_job(
+            JobStore.update(
+                tracked_job_id,
                 progress_message=(
                     f"Auto-run round {round_idx}/{max(1, rounds)}: "
                     f"simulation job {sim_job_id} running."
@@ -5122,7 +5011,8 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
             def _simulation_progress(msg):
                 if progress_cb:
                     progress_cb(f"[auto-run] round {round_idx}: {msg}")
-                _update_tracked_job(
+                JobStore.update(
+                    tracked_job_id,
                     progress_message=f"Auto-run round {round_idx}/{max(1, rounds)}: {msg}",
                     current_simulation_job_id=sim_job_id,
                 )
@@ -5208,7 +5098,8 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
                 "matched_results": len(matched),
                 "top_results": final_candidates[:min(5, len(final_candidates))],
             })
-            _update_tracked_job(
+            JobStore.update(
+                tracked_job_id,
                 progress_message=(
                     f"Auto-run round {round_idx}/{max(1, rounds)} complete: "
                     f"{len(matched)} matched feedback row(s)."
@@ -5221,7 +5112,7 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
     except Exception as exc:
         final_status = "failed"
         final_error = str(exc)
-        _update_tracked_job(status="failed", error=final_error, progress_message=final_error)
+        JobStore.update(tracked_job_id, status="failed", error=final_error, progress_message=final_error)
         raise
 
     summary = {
@@ -5237,7 +5128,8 @@ def evolution_auto_run(template: str, pools: Dict[str, List[str]],
     with open(result_file, "w", encoding="utf-8") as fh:
         json.dump(summary, fh, ensure_ascii=False, indent=2)
     job_status = "done" if final_status == "ok" else final_status
-    _update_tracked_job(
+    JobStore.update(
+        tracked_job_id,
         status=job_status,
         error=final_error,
         result_file=result_file,
@@ -5265,7 +5157,6 @@ def evolution_run_job(job_id: str, progress_cb=None) -> dict:
             progress_cb(msg)
         else:
             print(f"[evolution] {msg}", file=sys.stderr)
-        # Check stop
         if JobStore.is_stop_requested(job_id):
             raise RuntimeError("Stop requested")
 
@@ -5314,14 +5205,12 @@ def evolution_from_backtest(template: str, pools: Dict[str, List[str]],
     if "code" not in df.columns:
         return {"status": "error", "message": "Backtest CSV missing 'code' column."}
 
-    # Build norm_code index of backtest rows
     csv_index: Dict[str, dict] = {}
     for _, row in df.iterrows():
         code = str(row.get("code", "")).strip()
         if code:
             csv_index[_normalize_code(code)] = row.to_dict()
 
-    # Enumerate pool combos, find matches
     placeholders = _parse_placeholders(template)
     active       = [p for p in placeholders if p in pools]
     matched: List[Tuple[float, Dict[str, str], str]] = []
@@ -5329,7 +5218,6 @@ def evolution_from_backtest(template: str, pools: Dict[str, List[str]],
 
     all_combos = list(itertools.product(*[pools[p] for p in active]))
     if len(all_combos) > 20_000:
-        import random
         all_combos = random.sample(all_combos, 20_000)
 
     for combo in all_combos:

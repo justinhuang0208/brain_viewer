@@ -69,11 +69,8 @@ def _write_json_file(path: str, payload: Dict[str, Any]):
 
 
 def _load_config() -> Tuple[str, str]:
-    load_dotenv()
-    token = os.getenv("TELEGRAM_BOT_API_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+    token = _load_token()
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    if not token:
-        raise TelegramConfigError("Missing TELEGRAM_BOT_API_TOKEN (or TELEGRAM_BOT_TOKEN) in environment.")
     if not chat_id:
         raise TelegramConfigError("Missing TELEGRAM_CHAT_ID in environment.")
     return token, str(chat_id)
@@ -211,15 +208,13 @@ def request_session_refresh(credentials_path: str,
         return {"status": "logged_in"}
 
     if kind == "persona":
-        persisted = save_pending_persona_session(refresh_session, detail)
-        if not persisted:
-            logging.warning("Persona pending session was not persisted; callback must use runner memory.")
+        # authenticate_with_brain returns "persona" only after saving the challenge.
         _send_persona_prompt(detail, reason=reason)
         return {
             "status": "persona_required",
             "persona_url": detail,
             "session": refresh_session,
-            "persisted": persisted,
+            "persisted": True,
         }
 
     message = f"Session 刷新失敗：{detail}"
@@ -237,17 +232,12 @@ def _format_duration(delta: _dt.timedelta) -> str:
 
 
 def _format_seconds(value: Any) -> str:
+    import cli_services as svc
+
     try:
-        total_seconds = max(int(round(float(value))), 0)
+        return svc._format_seconds(float(value))
     except (TypeError, ValueError):
         return "N/A"
-    hours, remainder = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    if hours:
-        return f"{hours}h {minutes}m {seconds}s"
-    if minutes:
-        return f"{minutes}m {seconds}s"
-    return f"{seconds}s"
 
 
 def _session_status(credentials_path: str) -> dict:
@@ -707,7 +697,6 @@ class TelegramBotRunner:
         return int(raw) if raw else None
 
     def _save_offset(self, offset: int):
-        _ensure_state_dir()
         with atomic_text(OFFSET_FILE) as fh:
             fh.write(str(offset))
 
@@ -750,10 +739,6 @@ class TelegramBotRunner:
         elif result.get("status") == "persona_required":
             self.pending_persona_session = result.get("session")
             self.pending_persona_url = result.get("persona_url")
-            if self.pending_persona_session is None or not self.pending_persona_url:
-                self.pending_persona_session, self.pending_persona_url = load_pending_persona_session(
-                    self.credentials_path
-                )
 
     def _handle_status(self):
         send_telegram_message(build_status_message(self.credentials_path))

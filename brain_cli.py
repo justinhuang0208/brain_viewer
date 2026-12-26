@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime
 from typing import Any, Optional
 
 # Make sure the script can be run from anywhere
@@ -66,16 +67,16 @@ def _service_error(data: Any) -> Optional[str]:
     return None
 
 
+def _print_json_error(message: str, indent: int = 2):
+    error = _envelope(None, ok=False, status="error", errors=[{"message": message}])
+    print(json.dumps(error, ensure_ascii=False, indent=indent, default=str))
+
+
 def _out(data: Any, as_json: bool, indent: int = 2):
     service_error = _service_error(data)
     if service_error:
         if as_json:
-            print(json.dumps(
-                _envelope(None, ok=False, status="error", errors=[{"message": service_error}]),
-                ensure_ascii=False,
-                indent=indent,
-                default=str,
-            ))
+            _print_json_error(service_error, indent)
             sys.exit(1)
         _err(service_error)
     if as_json:
@@ -129,16 +130,10 @@ def _print_item(item: Any):
         print(f"  {item}")
 
 
-def _table(rows: list, columns: Optional[list] = None, max_col_width: int = 40):
+def _table(rows: list, columns: list, max_col_width: int = 40):
     """Print a simple fixed-width table."""
     if not rows:
         print("  (no rows)")
-        return
-    if columns is None:
-        columns = list(rows[0].keys()) if isinstance(rows[0], dict) else None
-    if columns is None:
-        for r in rows:
-            print(f"  {r}")
         return
     widths = {c: len(str(c)) for c in columns}
     for row in rows:
@@ -154,14 +149,9 @@ def _table(rows: list, columns: Optional[list] = None, max_col_width: int = 40):
 
 def _err(msg: str):
     if _JSON_MODE:
-        print(json.dumps(
-            _envelope(None, ok=False, status="error", errors=[{"message": msg}]),
-            ensure_ascii=False,
-            indent=2,
-            default=str,
-        ))
-        sys.exit(1)
-    print(f"Error: {msg}", file=sys.stderr)
+        _print_json_error(msg)
+    else:
+        print(f"Error: {msg}", file=sys.stderr)
     sys.exit(1)
 
 
@@ -184,12 +174,7 @@ def _progress(msg: str):
 class BrainArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         if _JSON_MODE:
-            print(json.dumps(
-                _envelope(None, ok=False, status="error", errors=[{"message": message}]),
-                ensure_ascii=False,
-                indent=2,
-                default=str,
-            ))
+            _print_json_error(message)
             self.exit(2)
         super().error(message)
 
@@ -456,45 +441,31 @@ def _resolve_template(args) -> str:
 
 def cmd_generate(args):
     sub = args.generate_cmd
+    if sub not in ("preview", "file"):
+        _err(f"Unknown generate sub-command: {sub}")
+
+    previews = svc.generate_preview(
+        _resolve_template(args),
+        _parse_pools(getattr(args, "pool", []) or []),
+        limit=getattr(args, "limit", 20 if sub == "preview" else 1000),
+        eliminate_dead=not getattr(args, "no_dead_code_elim", False),
+    )
 
     if sub == "preview":
-        template = _resolve_template(args)
-        pools    = _parse_pools(getattr(args, "pool", []) or [])
-        results  = svc.generate_preview(
-            template, pools,
-            limit=getattr(args, "limit", 20),
-            eliminate_dead=not getattr(args, "no_dead_code_elim", False),
-        )
         if args.json:
-            _out(results, True)
+            _out(previews, True)
         else:
-            print(f"Generated {len(results)} strategy previews:")
-            for r in results:
+            print(f"Generated {len(previews)} strategy previews:")
+            for r in previews:
                 print(f"\n  [{r['index']}] candidate={r['candidate']}")
                 print(f"       code: {r['code'][:120]}")
 
-    elif sub == "file":
-        template = _resolve_template(args)
-        pools    = _parse_pools(getattr(args, "pool", []) or [])
-        previews = svc.generate_preview(
-            template, pools,
-            limit=getattr(args, "limit", 1000),
-            eliminate_dead=not getattr(args, "no_dead_code_elim", False),
-        )
-        # Apply simulation param overrides
-        sim_params = {}
-        for param in ("decay", "delay", "neutralization", "region", "truncation", "universe"):
-            val = getattr(args, param, None)
-            if val is not None:
-                sim_params[param] = val
-
+    else:
+        sim_params = _explicit_sim_param_overrides(args)
         output = getattr(args, "output", None) or os.path.join(svc.ALPHAS_DIR,
-            f"generated_{__import__('datetime').datetime.now().strftime('%Y%m%d_%H%M%S')}.py")
+            f"generated_{datetime.now():%Y%m%d_%H%M%S}.py")
         result = svc.generate_file(previews, output, sim_params or None)
         _out(result, args.json)
-
-    else:
-        _err(f"Unknown generate sub-command: {sub}")
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +530,6 @@ def _load_params_from_arg(args) -> list:
     if getattr(args, "params_json", None):
         return _apply_sim_param_overrides(json.loads(args.params_json), overrides)
     if getattr(args, "code", None):
-        # Quick inline single-alpha shorthand
         defaults = {
             "code":          args.code,
             **_SIM_PARAM_DEFAULTS,
@@ -596,8 +566,6 @@ def _load_alpha_targets(positional: Optional[list], targets_file: Optional[str])
                 payload = json.loads(stripped)
             except json.JSONDecodeError as exc:
                 _err(f"Targets file JSON is invalid: {exc}")
-            if not isinstance(payload, list):
-                _err("Targets file JSON must be an array of alpha IDs.")
             targets.extend(str(item).strip() for item in payload if str(item).strip())
         else:
             for line in content.splitlines():
@@ -697,7 +665,6 @@ def cmd_simulate(args):
         _out(result, args.json)
 
     elif sub == "run":
-        # Support running immediately (no pre-enqueue required)
         if getattr(args, "job_id", None):
             if args.request_id is not None:
                 _err("--request-id is for new submissions only.")
@@ -906,6 +873,17 @@ def cmd_alpha(args):
 # backtest group
 # ---------------------------------------------------------------------------
 
+def _output_backtest_rows(args, df, heading: str, columns: list):
+    if df is None:
+        _err(f"File '{args.file}' not found.")
+    rows = df.to_dict(orient="records")
+    if args.json:
+        _out({"rows": rows, "total": len(df)}, True)
+    else:
+        print(heading.format(total=len(df)))
+        _table(rows[:25], columns)
+
+
 def cmd_backtest(args):
     sub = args.backtest_cmd
 
@@ -944,26 +922,14 @@ def cmd_backtest(args):
             neutralization= getattr(args, "neutralization", None),
             data_dir      = args.data_dir,
         )
-        if df is None:
-            _err(f"File '{args.file}' not found.")
-        rows = df.to_dict(orient="records")
-        if args.json:
-            _out({"rows": rows, "total": len(df)}, True)
-        else:
-            print(f"Filtered: {len(df)} rows")
-            _table(rows[:25], ["passed", "sharpe", "fitness", "turnover", "universe", "code"])
+        _output_backtest_rows(args, df, "Filtered: {total} rows",
+                              ["passed", "sharpe", "fitness", "turnover", "universe", "code"])
 
     elif sub == "score":
         top_n = getattr(args, "top", 0)
         df    = svc.backtest_score(args.file, top_n=top_n, data_dir=args.data_dir)
-        if df is None:
-            _err(f"File '{args.file}' not found.")
-        rows = df.to_dict(orient="records")
-        if args.json:
-            _out({"rows": rows, "total": len(df)}, True)
-        else:
-            print(f"Scored {len(df)} rows (composite_score added):")
-            _table(rows[:25], ["composite_score", "passed", "sharpe", "fitness", "universe", "code"])
+        _output_backtest_rows(args, df, "Scored {total} rows (composite_score added):",
+                              ["composite_score", "passed", "sharpe", "fitness", "universe", "code"])
 
     elif sub == "diversity":
         top_n      = getattr(args, "top", 20)
@@ -971,14 +937,9 @@ def cmd_backtest(args):
         df         = svc.backtest_diversity_filter(
             args.file, top_n=top_n, min_hamming=min_hamming, data_dir=args.data_dir
         )
-        if df is None:
-            _err(f"File '{args.file}' not found.")
-        rows = df.to_dict(orient="records")
-        if args.json:
-            _out({"rows": rows, "total": len(df)}, True)
-        else:
-            print(f"Diversity-filtered: {len(df)} rows (top {top_n}, min_hamming={min_hamming}):")
-            _table(rows[:25], ["composite_score", "passed", "sharpe", "fitness", "code"])
+        heading = f"Diversity-filtered: {{total}} rows (top {top_n}, min_hamming={min_hamming}):"
+        _output_backtest_rows(args, df, heading,
+                              ["composite_score", "passed", "sharpe", "fitness", "code"])
 
     elif sub == "export":
         result = svc.backtest_export(args.file, args.output, format=args.format, data_dir=args.data_dir)
@@ -1117,35 +1078,25 @@ def cmd_telegram(args):
                 runner.run(once=getattr(args, "once", False))
         except (tg.TelegramConfigError, worker.PollerBusyError) as exc:
             _err(str(exc))
+        return
 
-    elif sub == "status":
-        try:
+    try:
+        if sub == "status":
             result = tg.send_status_message(credentials_path=args.credentials)
-        except tg.TelegramConfigError as exc:
-            _err(str(exc))
-        _out(result, args.json)
-
-    elif sub == "progress":
-        try:
+        elif sub == "progress":
             result = tg.send_simulation_progress_message(
                 job_id=getattr(args, "job_id", None),
             )
-        except tg.TelegramConfigError as exc:
-            _err(str(exc))
-        _out(result, args.json)
-
-    elif sub == "chat-id":
-        try:
+        elif sub == "chat-id":
             result = tg.discover_chat_id(
                 limit=getattr(args, "limit", 20),
                 write_env=getattr(args, "write_env", False),
             )
-        except tg.TelegramConfigError as exc:
-            _err(str(exc))
-        _out(result, args.json)
-
-    else:
-        _err(f"Unknown telegram sub-command: {sub}")
+        else:
+            _err(f"Unknown telegram sub-command: {sub}")
+    except tg.TelegramConfigError as exc:
+        _err(str(exc))
+    _out(result, args.json)
 
 
 # ---------------------------------------------------------------------------
@@ -1213,9 +1164,6 @@ def build_parser() -> argparse.ArgumentParser:
     ds_sub.required = True
 
     p_ds_list = ds_sub.add_parser("list", help="List locally cached datasets.")
-    p_ds_list.add_argument("--region", default=None, help="Region to query. Defaults to USA.")
-    p_ds_list.add_argument("--delay", type=int, default=None, help="Delay to query. Defaults to 1.")
-    p_ds_list.add_argument("--universe", default=None, help="Restrict results to one universe.")
 
     ds_sub.add_parser("scopes", help="List cached SQLite dataset region/delay scopes.")
 
@@ -1239,18 +1187,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds_show = ds_sub.add_parser("show", help="Show fields for a dataset.")
     p_ds_show.add_argument("dataset_id", help="Dataset ID (e.g., fundamental6).")
     p_ds_show.add_argument("--limit", type=int, default=50)
-    p_ds_show.add_argument("--region", default=None, help="Region to query. Defaults to USA.")
-    p_ds_show.add_argument("--delay", type=int, default=None, help="Delay to query. Defaults to 1.")
-    p_ds_show.add_argument("--universe", default=None, help="Restrict results to one universe.")
 
     p_ds_search = ds_sub.add_parser("search",
         help="Search field names and descriptions across all/one dataset.")
     p_ds_search.add_argument("query", help="Search term.")
     p_ds_search.add_argument("--dataset-id", default=None, dest="dataset_id",
                               help="Restrict search to one dataset.")
-    p_ds_search.add_argument("--region", default=None, help="Region to query. Defaults to USA.")
-    p_ds_search.add_argument("--delay", type=int, default=None, help="Delay to query. Defaults to 1.")
-    p_ds_search.add_argument("--universe", default=None, help="Restrict results to one universe.")
+
+    for query in (p_ds_list, p_ds_show, p_ds_search):
+        query.add_argument("--region", default=None, help="Region to query. Defaults to USA.")
+        query.add_argument("--delay", type=int, default=None, help="Delay to query. Defaults to 1.")
+        query.add_argument("--universe", default=None, help="Restrict results to one universe.")
 
     p_ds_export = ds_sub.add_parser("export-fields",
         help="Export a dataset's fields to a CSV file.")
@@ -1361,12 +1308,7 @@ def build_parser() -> argparse.ArgumentParser:
         pg.add_argument("--params-json", dest="params_json", metavar="JSON",
                          help="Inline JSON array of parameter dicts.")
         pg.add_argument("--code", help="Single alpha expression (shorthand).")
-        p.add_argument("--decay",          type=int,   default=None)
-        p.add_argument("--delay",          type=int,   default=None)
-        p.add_argument("--neutralization", default=None)
-        p.add_argument("--region",         default=None)
-        p.add_argument("--truncation",     type=float, default=None)
-        p.add_argument("--universe",       default=None)
+        _add_sim_param_args(p)
 
     p_enq = sim_sub.add_parser("enqueue",
         help="Enqueue a simulation job without running it.")
@@ -1540,14 +1482,10 @@ def build_parser() -> argparse.ArgumentParser:
     evo_sub = p_evo.add_subparsers(dest="evolution_cmd", metavar="<cmd>")
     evo_sub.required = True
 
-    def _add_evo_args(p, require_template: bool = True):
-        if require_template:
-            grp = p.add_mutually_exclusive_group(required=True)
-            grp.add_argument("--template",      help="Inline template code.")
-            grp.add_argument("--template-name", dest="template_name")
-        else:
-            p.add_argument("--template",      default=None)
-            p.add_argument("--template-name", dest="template_name", default=None)
+    def _add_evo_args(p):
+        grp = p.add_mutually_exclusive_group(required=True)
+        grp.add_argument("--template",      help="Inline template code.")
+        grp.add_argument("--template-name", dest="template_name")
         p.add_argument("--pool", action="append", metavar="name=val1,val2")
         p.add_argument("--pop-size",         type=int,   default=40, dest="pop_size")
         p.add_argument("--generations",      type=int,   default=10)
@@ -1685,19 +1623,8 @@ def main():
     parser = build_parser()
     args   = parser.parse_args(cleaned_argv)
 
-    # Inject the pre-processed global flags into the namespace
     args.json        = json_flag
     args.credentials = credentials
-
-    # Propagate shared flags down
-    if not hasattr(args, "datasets_dir"):
-        args.datasets_dir = svc.DATASETS_DIR
-    if not hasattr(args, "operators_dir"):
-        args.operators_dir = svc.OPERATORS_DIR
-    if not hasattr(args, "templates_dir"):
-        args.templates_dir = svc.TEMPLATES_DIR
-    if not hasattr(args, "data_dir"):
-        args.data_dir = svc.DATA_DIR
 
     handler = DISPATCH.get(args.group)
     if handler is None:

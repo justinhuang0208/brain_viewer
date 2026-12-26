@@ -104,8 +104,11 @@ async def verify(report, live):
                     group, names, *rest = (cell.strip() for cell in line.strip("|").split("|"))
                     if group in groups:
                         documented.update((group, name) for name in names.split(", "))
-                        named_tools = set(re.findall(r"`([a-z_]+)`", rest[0]))
-                        assert named_tools.intersection(report["tools"]), line
+                        # Only the leading list names tools. Later code spans describe arguments.
+                        tool_list = re.match(r"`[^`]+`(?:,\s*`[^`]+`)*(?=$|[ ;])", rest[0])
+                        assert tool_list, line
+                        named_tools = set(re.findall(r"`([^`]+)`", tool_list.group()))
+                        assert named_tools.issubset(report["tools"]), line
             actual = {(group, name) for group, parser in groups.items() for name in commands(parser)}
             assert documented == actual, documented.symmetric_difference(actual)
             report["cli_commands"] = sum(len(set(commands(p).values())) for p in groups.values())

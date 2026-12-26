@@ -36,6 +36,7 @@ class Cache(unittest.TestCase):
         self.assertEqual(len(svc.sync_active()["items"]), 1)
 
     def test_manual_history(self):
+        send = self.enterContext(patch("requests.Session.send", side_effect=AssertionError("unexpected HTTP")))
         r = self.registry
         r.save_active(["A"])
         r.record_platform_correlation("A", "self", "complete", 0)
@@ -50,7 +51,8 @@ class Cache(unittest.TestCase):
         self.assertEqual(len(r.platform_history("A", "self")), 2)
         with self.assertRaises(ValueError):
             r.record_platform_correlation("A", "prod", "complete", None)
-        self.session.get.assert_not_called()
+        self.assertFalse(self.session.mock_calls)
+        send.assert_not_called()
 
     def test_failed_first_incremental_refresh_keeps_csv_until_success(self):
         path = str(self.root)

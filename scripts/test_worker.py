@@ -3,6 +3,28 @@ from unittest.mock import Mock, patch
 
 import brain_worker as worker
 import telegram_integration as tg
+import wq_session
+
+
+class WorkerQueue(unittest.TestCase):
+    def test_busy_worker_reports_first_eligible_job_and_waits(self):
+        service = worker.BrainWorker()
+        jobs = [
+            dict(id="later", status="pending", created_at="2026-01-03"),
+            dict(id="manual", status="pending", created_at="2026-01-01", executor="inline"),
+            dict(id="first", status="pending", created_at="2026-01-02"),
+            dict(id="busy", status="running"),
+        ]
+        with patch.object(worker.svc, "simulate_cleanup_stale", return_value={}), \
+                patch.object(worker.svc, "simulate_list", return_value=jobs), \
+                patch.object(worker.svc, "simulate_run", return_value={"status": "done"}) as run:
+            with self.assertLogs(level="INFO") as logs:
+                service._run_pending_jobs_once()
+            self.assertIn("next_pending=first", logs.output[0])
+            run.assert_not_called()
+            jobs.pop()
+            service._run_pending_jobs_once()
+            self.assertEqual([c.args[0] for c in run.call_args_list], ["first"])
 
 
 class Polling(unittest.TestCase):
@@ -101,13 +123,34 @@ class Polling(unittest.TestCase):
 
     def test_persona_expired(self):
         brain_mcp = self.mcp
-        import wq_session
         session = Mock()
         session.post.return_value.ok = False
         session.post.return_value.status_code = 410
         with patch.object(brain_mcp, "auth_status", return_value=dict(data=dict(status="persona_pending"))), \
              patch.object(wq_session, "load_pending_persona_session", return_value=(session, "fixture")):
             self.assertEqual(brain_mcp.auth_login(action="complete")["next_action"], "renew")
+
+    def test_refresh_prompts_only_after_saving_persona_once(self):
+        session = Mock()
+        url = f"{wq_session.BRAIN_API_BASE}/authentication/persona"
+        session.post.return_value = Mock(status_code=401, text="", url=url,
+                                         headers={"WWW-Authenticate": "Persona", "Location": url})
+        for persisted in (True, False):
+            save = Mock(return_value=persisted)
+            with self.subTest(persisted=persisted), patch.object(tg, "load_persisted_session", return_value=session), \
+                    patch.object(wq_session, "save_pending_persona_session", save), \
+                    patch.object(tg, "save_pending_persona_session", save), \
+                    patch.object(tg, "send_telegram_message") as send:
+                result = tg.request_session_refresh("fixture")
+                save.assert_called_once_with(session, url)
+                send.assert_called_once()
+                if persisted:
+                    self.assertEqual(result, dict(status="persona_required", persona_url=url,
+                                                  session=session, persisted=True))
+                    self.assertIn(url, send.call_args.args[0])
+                else:
+                    self.assertEqual(result["status"], "error")
+                    self.assertNotIn(url, send.call_args.args[0])
 
     def test_nested_workspace(self):
         brain_mcp = self.mcp

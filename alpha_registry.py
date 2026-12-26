@@ -88,7 +88,6 @@ class AlphaRegistry:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
         conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
@@ -237,7 +236,6 @@ class AlphaRegistry:
                 result_link=row["result_link"],
                 settings_json=row["params_json"],
                 metrics_json=row["metrics_json"],
-                role="observed",
                 source=row["source"],
                 created_at=row["created_at"],
                 completed_at=row["completed_at"],
@@ -361,7 +359,7 @@ class AlphaRegistry:
                 role = CASE
                     WHEN alpha_platform_ids.role IN ('canonical', 'submitted', 'rejected_variant')
                         THEN alpha_platform_ids.role
-                    ELSE COALESCE(excluded.role, alpha_platform_ids.role)
+                    ELSE excluded.role
                 END,
                 source = COALESCE(excluded.source, alpha_platform_ids.source),
                 completed_at = COALESCE(excluded.completed_at, alpha_platform_ids.completed_at),
@@ -543,7 +541,6 @@ class AlphaRegistry:
                 conn,
                 alpha_id=alpha_id,
                 alpha_hash=alpha_hash,
-                role="observed",
                 source=source,
                 created_at=now,
             )
@@ -685,7 +682,6 @@ class AlphaRegistry:
                 result_link=result_link,
                 settings_json=_json_dumps(params or {}),
                 metrics_json=_json_dumps(metrics or {}),
-                role="observed",
                 source=source,
                 created_at=now,
                 completed_at=now,
@@ -855,20 +851,16 @@ class AlphaRegistry:
                 for row in conn.execute(sql, values).fetchall()
             ]
 
+        thresholds = (("sharpe", min_sharpe), ("fitness", min_fitness))
+
         def passes_metric(alpha: Dict[str, Any]) -> bool:
             metrics = alpha.get("latest_metrics") or {}
-            if min_sharpe is not None:
-                try:
-                    if float(metrics.get("sharpe", 0)) < min_sharpe:
+            try:
+                for metric, minimum in thresholds:
+                    if minimum is not None and float(metrics.get(metric, 0)) < minimum:
                         return False
-                except (TypeError, ValueError):
-                    return False
-            if min_fitness is not None:
-                try:
-                    if float(metrics.get("fitness", 0)) < min_fitness:
-                        return False
-                except (TypeError, ValueError):
-                    return False
+            except (TypeError, ValueError):
+                return False
             return True
 
         return [row for row in rows if passes_metric(row)][:max(int(limit), 1)]
@@ -1001,25 +993,15 @@ class AlphaRegistry:
         self,
         row: sqlite3.Row,
         *,
-        conn: Optional[sqlite3.Connection] = None,
+        conn: sqlite3.Connection,
         include_alpha_ids: bool = True,
-        include_platforms: bool = False,
     ) -> Dict[str, Any]:
         data = dict(row)
         data["latest_metrics"] = _json_loads(data.pop("latest_metrics_json", None), {})
-        if conn is not None:
-            platform_alphas = self._platform_alpha_rows_for_hash(conn, data["alpha_hash"])
-            data["platform_alpha_count"] = len(platform_alphas)
-            if include_alpha_ids:
-                data["alpha_ids"] = [row["alpha_id"] for row in platform_alphas]
-            if include_platforms:
-                data["platform_alphas"] = platform_alphas
-        else:
-            data["platform_alpha_count"] = 0
-            if include_alpha_ids:
-                data["alpha_ids"] = []
-            if include_platforms:
-                data["platform_alphas"] = []
+        platform_alphas = self._platform_alpha_rows_for_hash(conn, data["alpha_hash"])
+        data["platform_alpha_count"] = len(platform_alphas)
+        if include_alpha_ids:
+            data["alpha_ids"] = [platform["alpha_id"] for platform in platform_alphas]
         return data
 
     def _simulation_row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:

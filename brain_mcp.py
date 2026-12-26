@@ -502,8 +502,6 @@ def alphas_correlation(identifier: Identifier | None = None, targets: list[Ident
         else:
             loaded = [line.strip() for line in content.splitlines()
                       if line.strip() and not line.lstrip().startswith("#")]
-        if not isinstance(loaded, list):
-            raise ValueError("The target file must contain a JSON array or one ID per line.")
         ids.extend(loaded)
     if (not ids and not target_scope) or any(not isinstance(i, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", i) for i in ids):
         raise ValueError("Supply target alpha IDs from alphas_list, one per entry.")

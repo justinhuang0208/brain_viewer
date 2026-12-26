@@ -23,3 +23,8 @@ class FormulaGeneration(unittest.TestCase):
         template = "unused = volume;\na = {field};\nb = rank(a);\nrank(b)"
         [result] = svc.generate_preview(template, {"field": ["close"]})
         self.assertEqual(result["code"], "a = close;\nb = rank(a);\nrank(b)")
+
+    def test_assignments_only_keep_last_result_and_its_dependencies(self):
+        formula = "a = close;\nunused = volume;\nb = rank(a);\nresult = b + 1;"
+        self.assertEqual(svc._eliminate_dead_code(formula), "a = close;\nb = rank(a);\nresult = b + 1;")
+        self.assertEqual(svc._eliminate_dead_code("a = close;\n1"), "1")

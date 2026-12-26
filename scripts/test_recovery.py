@@ -297,6 +297,24 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.get.call_count, 4)
         self.post.assert_called_once()
 
+    def test_failed_poll_keeps_remote_reference_and_stops_timer(self):
+        for reply, message in [
+            (response(status="ERROR", message="invalid input"), "invalid input"),
+            (response(status="COMPLETE"), "no alpha id"),
+            (response(403), "403 Client Error"),
+            (ValueError("malformed response"), "malformed response"),
+        ]:
+            with self.subTest(message=message), patch.object(svc, "SIMULATION_SUBMIT_INTERVAL_SECONDS", 0):
+                job = svc.simulate_enqueue([dict(code="rank(close)")])
+                self.post.side_effect = [self.created()]
+                self.get.side_effect = [reply]
+                [failure] = svc.simulate_run(job)["failed_items"]
+                self.assertIn(message, failure["error"])
+                self.assertEqual(failure["simulation_url"], svc.BRAIN_API_BASE + "/simulations/xyz")
+                self.assertEqual(failure["active_timer_state"], "stopped")
+                self.assertEqual(failure["state"], "failed")
+                self.assertFalse(failure["retryable"])
+
     def test_killed_poll_resumes_in_worker(self):
         import brain_worker
         job = svc.simulate_enqueue([dict(code="rank(close)")])

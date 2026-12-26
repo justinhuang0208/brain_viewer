@@ -27,6 +27,27 @@ class RegistryMigrationTests(unittest.TestCase):
         self.assertEqual(after["matched_platform_alpha"]["role"], "rejected_variant")
         self.assertEqual(after, before)
 
+    def test_backfill_with_only_rejected_variants_has_no_canonical_id(self):
+        self.record("A", 1)
+        self.registry.reject("A", reason="high turnover")
+        with self.registry._connect() as conn:
+            conn.execute("UPDATE alphas SET canonical_alpha_id = NULL, latest_alpha_id = NULL")
+        alpha = AlphaRegistry(self.path).get_alpha("A")
+        self.assertIsNone(alpha["canonical_alpha_id"])
+        self.assertEqual(alpha["latest_alpha_id"], "A")
+        self.assertEqual(alpha["matched_platform_alpha"]["role"], "rejected_variant")
+
+    def test_list_checks_only_requested_metric_thresholds(self):
+        for field, sharpe, fitness in (("close", "2", "1"), ("open", None, 2), ("high", 3, "bad")):
+            self.registry.record_simulation(
+                f"rank({field})", job_id=field, status="done", alpha_id=field,
+                metrics={"sharpe": sharpe, "fitness": fitness},
+            )
+        for sharpe, fitness, expected in ((2, 1, "close"), (3, None, "high"), (None, 2, "open")):
+            with self.subTest(sharpe=sharpe, fitness=fitness):
+                rows = self.registry.list_alphas(min_sharpe=sharpe, min_fitness=fitness)
+                self.assertEqual([row["alpha_id"] for row in rows], [expected])
+
     def test_reopen_is_not_a_new_observation(self):
         self.record("A", 1)
         self.record("B", 2)
