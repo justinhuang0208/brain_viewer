@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm_publish:
-        description: 'Publish Brain Viewer v0.1.0 to the public MCP Registry'
+        description: 'Publish Brain Viewer v0.2.0 to the public MCP Registry'
         required: true
         type: boolean
         default: false
@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - name: Check release metadata
         run: |
-          jq -e '.name == "io.github.justinhuang0208/brain-viewer" and .version == "0.1.0" and .websiteUrl == "https://github.com/justinhuang0208/brain_viewer#connect-an-mcp-client" and (.packages == null) and (.remotes == null)' server.json
+          jq -e '.name == "io.github.justinhuang0208/brain-viewer" and .version == "0.2.0" and .websiteUrl == "https://github.com/justinhuang0208/brain_viewer#connect-an-mcp-client" and (.packages == null) and (.remotes == null)' server.json
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
       - name: Download and verify official publisher
