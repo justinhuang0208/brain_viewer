@@ -1,4 +1,4 @@
-# Brain Viewer: WorldQuant BRAIN MCP Server & Python CLI
+# Brain Viewer | Local MCP server and Python CLI
 
 **AI-powered alpha research, automated simulations, and backtest analysis for WorldQuant BRAIN.**
 
@@ -27,7 +27,41 @@ flowchart LR
     F --> H["WorldQuant BRAIN API"]
 ```
 
-A WorldQuant BRAIN account is required for live platform requests. Local operator lookup and formula validation can be used before login. Brain Viewer is an independent project and is not an official WorldQuant product.
+## API access and responsibility
+
+Brain Viewer is an independent project without affiliation with or endorsement by WorldQuant.
+The local stdio server and CLI use your own credentials and session for remote requests.
+Installing a client grants no platform access. WorldQuant enforces the permissions, feature
+availability and quotas of the signed-in account. An account alone does not guarantee API access.
+
+- Use only endpoints, automation and data access authorized for your account under the
+  [BRAIN User Agreement](https://platform.worldquantbrain.com/agreements/user-agreement)
+  and any applicable API, consultant or data-provider terms. Respect rate limits and access denials.
+- Use your own account. Keep credentials, cookies, verification links and tokens private.
+  Allow only trusted clients. Review submissions and quota-consuming jobs before approving them.
+- Formula validation runs locally. Simulations, login and catalog refresh contact BRAIN.
+  Tool results can reach your AI provider, and optional Telegram notifications leave the machine.
+  Check what you are permitted to disclose before enabling either integration.
+
+## License and data
+
+The original Brain Viewer software, documentation and synthetic test fixtures are licensed
+under the [Apache License 2.0](LICENSE). This license grants no rights to WorldQuant services,
+trademarks, third-party datasets, operator documentation, credentials or account-specific results.
+Their respective agreements govern use and redistribution. Dependencies retain their own licenses.
+
+### Before updating an older checkout
+
+**Back up local data before pulling or switching branches.** Git can remove previously tracked
+files during an update, even when the new revision ignores those paths. The safest upgrade is to
+keep the old checkout intact and clone the updated branch into a different directory. Stop workers
+before copying state. Copy the complete `datasets/` and `operators/` directories to a private
+location outside the checkout, including any SQLite files. Check the copies before updating.
+Restore them to the selected data directory only if needed. Avoid overwriting newer local files.
+Never force-add caches or credentials to Git.
+
+Fresh installs start with empty catalogs. For authorized accounts, follow the [login steps](#brain-login)
+and refresh the specific catalogs you need. Offline tests generate fictional data in a temporary directory.
 
 [CLI quick start](#cli-quick-start) · [Connect an MCP client](#connect-an-mcp-client) · [BRAIN login](#brain-login) · [CLI to MCP reference](#cli-to-mcp-reference) · [CLI reference](#cli-reference) · [Local data](#local-data)
 
@@ -43,14 +77,13 @@ conda activate brain
 python -m pip install pandas requests python-dotenv
 ```
 
-Try the local operator catalog and validate a formula. Both commands work before you log in.
+Validate a formula offline, including on a new installation with empty catalogs.
 
 ```bash
-python brain_cli.py operators show ts_rank --json
 python brain_cli.py simulate validate-params --code 'rank(volume)' --json
 ```
 
-The first command returns the operator definition. The second returns `data.valid` for the formula and its settings. To submit a simulation or refresh the catalog from BRAIN, complete the [login steps](#brain-login).
+Check `data.valid` for the result. A local check cannot guarantee platform acceptance.
 
 ## Connect an MCP client
 
@@ -69,7 +102,7 @@ codex mcp add brain-viewer -- "$BRAIN_PYTHON" "$BRAIN_SERVER"
 codex mcp get brain-viewer
 ```
 
-Open a new Codex chat. Ask it to use `brain-viewer` to look up the definition of the `ts_rank` operator.
+Open a new Codex chat. Ask it to validate `rank(volume)` locally with `brain-viewer` and skip submission.
 
 ### Claude Code
 
@@ -107,7 +140,7 @@ print(json.dumps({"mcpServers": {"brain-viewer": {
 PYCONFIG
 ```
 
-Merge the `brain-viewer` entry into the client's configuration and reload the client. To verify the connection, find `operators_show` in the tool list and call it with `{"name":"ts_rank"}`. The result includes the cached FASTEXPR definition.
+Merge the `brain-viewer` entry into the client's configuration and reload the client. To verify the connection, call `simulations_validate` with `{"code":"rank(volume)"}` and check `data.valid`.
 
 ## Using params files outside the default workspace
 
