@@ -71,6 +71,8 @@ class Recovery(unittest.TestCase):
     def test_checked_zero_and_idempotence(self):
         job = self.job(20)
         completed = [dict(self.item(i), row=[0]*15) for i in range(5)]
+        # These legacy rows already exist on disk and have no verifiable alpha ID.
+        svc._sync_results(self.path, completed)
         items = [self.item(i) for i in reversed(range(12))]
         items.extend(dict(uuid=str(i), state="pending") for i in range(12, 20))
         JobStore.update(job, completed_rows=completed, simulation_items=items)
@@ -87,7 +89,9 @@ class Recovery(unittest.TestCase):
             self.assertEqual(again["job"], report["job"])
         self.assertEqual(self.count(), 7)
         with open(self.path, newline="") as fh:
-            self.assertEqual(len(list(csv.DictReader(fh))), 12)
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(sum(list(row.values()) == ["0"] * 15 for row in rows), 5)
         self.assertEqual(Path(self.path).stat().st_mtime_ns, before)
         self.assertEqual(svc.simulate_results(job)["total"], 12)
         self.post.assert_not_called()
@@ -229,6 +233,69 @@ class Recovery(unittest.TestCase):
         r = response(201)
         r.headers["Location"] = "/simulations/xyz"
         return r
+
+    def test_cli_auto_run_default_settings_reach_simulation(self):
+        import brain_cli
+        command = [
+            "brain_cli.py", "evolution", "auto-run", "--template", "rank({field})", "--pool", "field=close",
+            "--rounds", "1", "--generations", "1", "--pop-size", "1", "--top-k", "1",
+            "--json", "--credentials", "fixture.json",
+        ]
+        self.post.side_effect = [self.created()]
+        with patch("sys.argv", command), patch.object(brain_cli, "_JSON_MODE", True), \
+             patch.object(brain_cli, "_out") as output:
+            brain_cli.main()
+        summary = output.call_args.args[0]
+        self.assertEqual(summary["status"], "ok", summary.get("error"))
+        self.assertEqual(summary["history"][0]["matched_results"], 1)
+        self.post.assert_called_once()
+        settings = self.post.call_args.kwargs["json"]["settings"]
+        for key, value in dict(region="USA", delay=1, neutralization="SUBINDUSTRY",
+                               decay=4, truncation=0.08, universe="TOP3000").items():
+            self.assertEqual(settings[key], value, key)
+
+    def test_auto_run_stop_interrupts_child_waiting_for_login(self):
+        other = svc.simulate_enqueue([dict(code="other")])
+        def stop_parent(*args):
+            [parent] = JobStore.list_jobs("evolution")
+            svc.evolution_stop(parent["id"])
+            return {"status": "expired"}
+
+        with patch.object(svc, "get_session_for_request", return_value=(None, "persona", "fixture")), \
+             patch.object(svc, "_notify_login_issue"), \
+             patch.object(svc, "auth_login_status", side_effect=stop_parent) as status, \
+             patch.object(svc.time, "sleep", side_effect=AssertionError("kept waiting after stop")):
+            result = svc.evolution_auto_run("rank(close)", {}, rounds=1)
+        status.assert_called_once()
+        self.assertEqual(result["status"], "stopped")
+        child = JobStore.get(result["history"][0]["simulation_job_id"])
+        self.assertEqual(child["status"], "stopped")
+        self.assertFalse(child["auth_waiting"])
+        self.assertFalse(JobStore.is_stop_requested(other))
+        self.assertEqual(JobStore.get(other)["status"], "pending")
+        self.post.assert_not_called()
+
+    def test_auto_run_literal_formula_finishes_and_can_run_again(self):
+        self.post.side_effect = [self.created(), self.created()]
+        with patch.object(svc, "SIMULATION_SUBMIT_INTERVAL_SECONDS", 0):
+            for _ in range(2):
+                result = svc.evolution_auto_run("rank(close)", {}, rounds=1)
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["history"][0]["matched_results"], 1)
+                self.assertEqual(JobStore.get(result["job_id"])["status"], "done")
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_poll_recovers_after_fractional_retry_and_connection_loss(self):
+        job = svc.simulate_enqueue([dict(code="x")])
+        self.post.side_effect = [self.created()]
+        waiting = response(status="RUNNING", progress=0.5)
+        waiting.headers["Retry-After"] = "0.01"
+        self.get.side_effect = [waiting, requests.ConnectionError(), response(status="COMPLETE", alpha="A"), details()]
+        with patch.object(svc, "SIMULATION_POLL_BACKOFF_MAX_SECONDS", 0.01):
+            done = svc.simulate_run(job)
+        self.assertTrue(done["fully_successful"])
+        self.assertEqual(self.get.call_count, 4)
+        self.post.assert_called_once()
 
     def test_killed_poll_resumes_in_worker(self):
         import brain_worker
@@ -806,6 +873,102 @@ class Recovery(unittest.TestCase):
             self.assertEqual(json.loads(metrics[0])["sharpe"], 1.8)
             self.assertEqual(svc.simulate_reconcile(job)["checked_count"], 0)
 
+    def test_reconcile_does_not_overwrite_csv_with_conflicting_manifest(self):
+        job = self.job(1)
+        session = svc.CLISimulationSession(existing_session=requests.Session())
+        row = session._alpha_row_from_payload("A0", self.params[0], details().json())
+        svc._sync_results(self.path, [dict(row=row)])
+        original = Path(self.path).read_bytes()
+        for column, value in ((1, 0), (14, "rank(open)")):
+            with self.subTest(column=column):
+                invalid = row.copy()
+                invalid[column] = value
+                entry = dict(uuid="0", row=invalid)
+                JobStore.update(job, completed_rows=[entry])
+                report = svc.simulate_reconcile(job)
+                self.assertEqual(Path(self.path).read_bytes(), original)
+                self.assertEqual(report["ambiguous_count"], 1)
+                self.assertEqual(report["job"]["completed_rows"], [entry])
+                self.assertEqual(self.count(), 0)
+        self.get.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_reconcile_mixed_results_only_syncs_verified_rows(self):
+        job = self.job(2)
+        session = svc.CLISimulationSession(existing_session=requests.Session())
+        first = session._alpha_row_from_payload("A0", self.params[0], details().json())
+        svc._sync_results(self.path, [dict(row=first)])
+        first[1] = 0
+        JobStore.update(job, completed_rows=[dict(self.item(0), row=first)],
+                        simulation_items=[self.item(1)])
+        for expected in (1, 0):
+            report = svc.simulate_reconcile(job)
+            self.assertEqual(report["ambiguous_count"], 1)
+            self.assertEqual(report["recovered_count"], expected)
+            with open(self.path, newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertCountEqual([(r["decay"], r["delay"]) for r in rows], [("0", "1"), ("1", "1")])
+            self.assertEqual(self.count(), 1)
+        self.post.assert_not_called()
+
+    def test_reconcile_checks_all_manifest_references_before_backfill(self):
+        session = svc.CLISimulationSession(existing_session=requests.Session())
+        for conflict in ("item", "uuid", "link"):
+            with self.subTest(conflict=conflict):
+                job = self.job(2)
+                row = session._alpha_row_from_payload("A0", self.params[0], details().json())
+                svc._sync_results(self.path, [dict(row=row)])
+                original = Path(self.path).read_bytes()
+                row[6] = 99
+                completed = [dict(uuid="0", row=row)]
+                items = []
+                if conflict == "item":
+                    items.append(dict(self.item(0), alpha_id="A1"))
+                else:
+                    index = 0 if conflict == "uuid" else 1
+                    second = session._alpha_row_from_payload("A0", self.params[index], details().json())
+                    completed.append(dict(uuid=str(index), row=second))
+                JobStore.update(job, simulation_items=items, completed_rows=completed)
+                report = svc.simulate_reconcile(job)
+                self.assertEqual(Path(self.path).read_bytes(), original)
+                self.assertTrue(report["ambiguous"])
+                self.assertFalse(self.registry.completed_simulations(job))
+        self.get.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_resume_with_pending_result_keeps_disputed_row_out_of_csv(self):
+        job = svc.simulate_enqueue([dict(code="x"), dict(code="y")])
+        saved = JobStore.get(job)
+        first = saved["params"]["params"][0]
+        row = svc.CLISimulationSession(existing_session=requests.Session())._alpha_row_from_payload(
+            "A", first, details().json())
+        svc._sync_results(self.path, [dict(row=row)])
+        row[1] = 0
+        JobStore.update(job, completed_rows=[dict(uuid=first["uuid"], row=row)], result_file=self.path)
+        self.assertEqual(svc.simulate_reconcile(job)["ambiguous_count"], 1)
+        self.post.side_effect = [self.created()]
+        svc.simulate_run(job)
+        self.post.assert_called_once()
+        with open(self.path, newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertCountEqual([(r["code"], r["delay"]) for r in rows], [("x", "1"), ("y", "1")])
+        self.assertEqual(self.count(), 1)
+
+    def test_poll_must_not_reuse_disputed_alpha_link(self):
+        job = self.job(2)
+        row = svc.CLISimulationSession(existing_session=requests.Session())._alpha_row_from_payload(
+            "A0", self.params[0], details().json())
+        svc._sync_results(self.path, [dict(row=row)])
+        original = Path(self.path).read_bytes()
+        row[1] = 0
+        JobStore.update(job, completed_rows=[dict(uuid="0", row=row)], simulation_items=[self.item(1)])
+        self.get.side_effect = [response(status="COMPLETE", alpha="A0"), details()]
+        report = svc.simulate_reconcile(job)
+        self.assertEqual(Path(self.path).read_bytes(), original)
+        self.assertEqual(report["recovered_count"], 0)
+        self.assertEqual(self.count(), 0)
+        self.post.assert_not_called()
+
     def test_manifest_backfills_registry(self):
         job = self.job(1)
         row = svc.CLISimulationSession(existing_session=requests.Session())._alpha_row_from_payload(
@@ -813,8 +976,10 @@ class Recovery(unittest.TestCase):
         JobStore.update(job, completed_rows=[dict(self.item(0), row=row)])
         with patch.object(self.registry, "record_simulation_row", side_effect=OSError("disk")):
             self.assertEqual(svc.simulate_reconcile(job)["error_count"], 1)
+        self.assertFalse(Path(self.path).exists())
         for _ in range(2):
             self.assertEqual(svc.simulate_reconcile(job)["error_count"], 0)
+        self.assertTrue(Path(self.path).is_file())
         self.assertEqual(self.count(), 1)
         self.get.assert_not_called()
 

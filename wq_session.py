@@ -122,11 +122,13 @@ def save_login_cookies(session: requests.Session,
                        login_time_file: str = LOGIN_TIME_FILE) -> bool:
     if not session.cookies:
         return False
-    with open(session_file, "wb") as fh:
-        pickle.dump(requests.utils.dict_from_cookiejar(session.cookies), fh)
     login_time = datetime.datetime.now()
-    with open(login_time_file, "wb") as fh:
-        pickle.dump(login_time, fh)
+    try:
+        with atomic_text(session_file) as cookies, atomic_text(login_time_file) as timestamp:
+            pickle.dump(requests.utils.dict_from_cookiejar(session.cookies), cookies.buffer)
+            pickle.dump(login_time, timestamp.buffer)
+    except OSError:
+        return False
     try:
         _save_timing(session, login_time, _timing_file(login_time_file))
     except OSError:
@@ -138,16 +140,28 @@ def save_login_cookies(session: requests.Session,
 def save_pending_persona_session(session: requests.Session, persona_url: str,
                                  pending_session_file: str = PENDING_SESSION_FILE,
                                  pending_persona_file: str = PENDING_PERSONA_FILE) -> bool:
-    if not session.cookies:
+    # A Persona challenge may precede the first cookie. Credentials and the
+    # inquiry URL are enough to retry it, but only saved login cookies grant access.
+    try:
+        with atomic_text(pending_persona_file) as metadata, atomic_text(pending_session_file) as cookies:
+            pickle.dump(requests.utils.dict_from_cookiejar(session.cookies), cookies.buffer)
+            json.dump({
+                "persona_url": persona_url,
+                "created_at": datetime.datetime.now().isoformat(),
+            }, metadata)
+    except OSError:
         return False
-    with open(pending_session_file, "wb") as fh:
-        pickle.dump(requests.utils.dict_from_cookiejar(session.cookies), fh)
-    with open(pending_persona_file, "w", encoding="utf-8") as fh:
-        json.dump({
-            "persona_url": persona_url,
-            "created_at": datetime.datetime.now().isoformat(),
-        }, fh)
     return True
+
+
+def _read_cookies(path):
+    with open(path, "rb") as fh:
+        data = pickle.load(fh)
+    if not isinstance(data, dict) or not all(
+        isinstance(name, str) and name and isinstance(value, str) for name, value in data.items()
+    ):
+        raise ValueError("Invalid saved cookies.")
+    return data
 
 
 def load_pending_persona_session(credentials_path: str = DEFAULT_CREDENTIALS_PATH,
@@ -157,8 +171,7 @@ def load_pending_persona_session(credentials_path: str = DEFAULT_CREDENTIALS_PAT
         return None, None
     try:
         session = build_session_from_credentials(credentials_path)
-        with open(pending_session_file, "rb") as fh:
-            session.cookies.update(requests.utils.cookiejar_from_dict(pickle.load(fh)))
+        session.cookies.update(_read_cookies(pending_session_file))
         with open(pending_persona_file, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         session.persona_created_at = data.get("created_at")
@@ -171,17 +184,21 @@ def load_pending_persona_session(credentials_path: str = DEFAULT_CREDENTIALS_PAT
 def load_login_cookies(session: requests.Session,
                        session_file: str = SESSION_FILE,
                        login_time_file: str = LOGIN_TIME_FILE) -> Tuple[bool, Optional[datetime.datetime]]:
-    loaded = False
     login_time = None
-    if os.path.exists(session_file):
-        with open(session_file, "rb") as fh:
-            cookie_data = pickle.load(fh)
-        session.cookies.update(requests.utils.cookiejar_from_dict(cookie_data))
-        loaded = True
-    if os.path.exists(login_time_file):
-        with open(login_time_file, "rb") as fh:
-            login_time = pickle.load(fh)
-    return loaded, login_time
+    try:
+        cookie_data = _read_cookies(session_file)
+        if not cookie_data:
+            return False, None
+        if os.path.exists(login_time_file):
+            with open(login_time_file, "rb") as fh:
+                login_time = pickle.load(fh)
+            if not isinstance(login_time, datetime.datetime) or login_time.tzinfo is not None:
+                return False, None
+    except (OSError, EOFError, pickle.UnpicklingError, ValueError, TypeError,
+            AttributeError, ImportError, IndexError, OverflowError):
+        return False, None
+    session.cookies.update(cookie_data)
+    return True, login_time
 
 
 def clear_login_state(session_file: str = SESSION_FILE,
@@ -206,7 +223,7 @@ def load_persisted_session(credentials_path: str = DEFAULT_CREDENTIALS_PATH,
         session = build_session_from_credentials(credentials_path)
     except Exception:
         return None
-    loaded, _ = load_login_cookies(session, session_file=session_file, login_time_file=login_time_file)
+    loaded, session.login_time = load_login_cookies(session, session_file=session_file, login_time_file=login_time_file)
     return session if loaded else None
 
 
@@ -220,7 +237,8 @@ def authenticate_with_brain(session: requests.Session,
         return session, None, None
     persona_url = extract_persona_url(response, body)
     if persona_url:
-        save_pending_persona_session(session, persona_url)
+        if not save_pending_persona_session(session, persona_url):
+            return None, "error", "Pending Persona verification could not be saved."
         return session, "persona", persona_url
     return None, "error", f"Login failed: {_detail_from_response(response, body)}"
 

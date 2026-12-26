@@ -166,7 +166,9 @@ def auth_login(action: Literal["start", "complete", "renew"] = "start",
         if not url or session is None:
             raise ValueError("No pending verification. Call auth_login with action=start.")
         response = session.post(url, timeout=15)
-        if response.ok and wq.save_login_cookies(session):
+        if response.ok:
+            if not wq.save_login_cookies(session):
+                raise ValueError("Session cookies were not saved.")
             return auth_status()["data"]
         return {"status": "persona_pending", "http_status": response.status_code,
                 "next_action": "renew" if response.status_code == 410 else "complete",

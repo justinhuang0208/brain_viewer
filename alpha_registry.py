@@ -206,19 +206,14 @@ class AlphaRegistry:
         return any(row["name"] == column for row in rows)
 
     def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE")
         if not self._column_exists(conn, "alphas", "canonical_alpha_id"):
             conn.execute("ALTER TABLE alphas ADD COLUMN canonical_alpha_id TEXT")
         if not self._column_exists(conn, "alphas", "latest_alpha_id"):
             conn.execute("ALTER TABLE alphas ADD COLUMN latest_alpha_id TEXT")
 
-        conn.execute(
-            """
-            UPDATE alphas
-            SET latest_alpha_id = COALESCE(latest_alpha_id, alpha_id)
-            WHERE alpha_id IS NOT NULL
-            """
-        )
-
+        # Replaying history is only for missing IDs. Existing rows may include
+        # decisions and observations newer than their last simulation.
         rows = conn.execute(
             """
             SELECT
@@ -226,6 +221,9 @@ class AlphaRegistry:
                 params_json, metrics_json, source, created_at, completed_at
             FROM simulations
             WHERE alpha_id IS NOT NULL AND alpha_id != ''
+              AND NOT EXISTS (
+                  SELECT 1 FROM alpha_platform_ids p WHERE p.alpha_id = simulations.alpha_id
+              )
             ORDER BY COALESCE(completed_at, created_at), created_at
             """
         ).fetchall()
@@ -243,13 +241,21 @@ class AlphaRegistry:
                 source=row["source"],
                 created_at=row["created_at"],
                 completed_at=row["completed_at"],
+                last_seen_at=row["completed_at"] or row["created_at"],
             )
 
-        alpha_hashes = [
-            row["alpha_hash"]
-            for row in conn.execute("SELECT DISTINCT alpha_hash FROM alpha_platform_ids").fetchall()
-        ]
-        for alpha_hash in alpha_hashes:
+        families = conn.execute(
+            """
+            SELECT alpha_hash, canonical_alpha_id, latest_alpha_id
+            FROM alphas
+            WHERE (canonical_alpha_id IS NULL OR latest_alpha_id IS NULL)
+              AND EXISTS (
+                  SELECT 1 FROM alpha_platform_ids p WHERE p.alpha_hash = alphas.alpha_hash
+              )
+            """
+        ).fetchall()
+        for family in families:
+            alpha_hash = family["alpha_hash"]
             explicit = conn.execute(
                 """
                 SELECT p.alpha_id
@@ -272,8 +278,8 @@ class AlphaRegistry:
                 """
                 SELECT alpha_id
                 FROM alpha_platform_ids
-                WHERE alpha_hash = ?
-                ORDER BY created_at, COALESCE(completed_at, created_at)
+                WHERE alpha_hash = ? AND role != 'rejected_variant'
+                ORDER BY (role = 'canonical') DESC, created_at, COALESCE(completed_at, created_at)
                 LIMIT 1
                 """,
                 (alpha_hash,),
@@ -288,46 +294,34 @@ class AlphaRegistry:
                 """,
                 (alpha_hash,),
             ).fetchone()
-            canonical_alpha_id = (
+            canonical_alpha_id = family["canonical_alpha_id"] or (
                 explicit["alpha_id"] if explicit else
                 first["alpha_id"] if first else
                 None
             )
+            latest_alpha_id = family["latest_alpha_id"] or latest["alpha_id"]
             conn.execute(
                 """
                 UPDATE alphas
-                SET canonical_alpha_id = COALESCE(?, ?),
-                    latest_alpha_id = COALESCE(?, latest_alpha_id, alpha_id),
-                    alpha_id = COALESCE(?, alpha_id)
+                SET canonical_alpha_id = ?, latest_alpha_id = ?, alpha_id = ?
                 WHERE alpha_hash = ?
                 """,
-                (
-                    canonical_alpha_id,
-                    canonical_alpha_id,
-                    latest["alpha_id"] if latest else None,
-                    latest["alpha_id"] if latest else None,
-                    alpha_hash,
-                ),
+                (canonical_alpha_id, latest_alpha_id, latest_alpha_id, alpha_hash),
             )
-            if canonical_alpha_id:
-                conn.execute(
-                    """
-                    UPDATE alpha_platform_ids
-                    SET role = 'observed'
-                    WHERE alpha_hash = ?
-                      AND role = 'canonical'
-                      AND alpha_id != ?
-                    """,
-                    (alpha_hash, canonical_alpha_id),
-                )
+            if canonical_alpha_id and family["canonical_alpha_id"] is None:
                 conn.execute(
                     """
                     UPDATE alpha_platform_ids
                     SET role = 'canonical'
-                    WHERE alpha_id = ?
+                    WHERE alpha_id = ? AND role = 'observed'
                     """,
                     (canonical_alpha_id,),
                 )
+
+        conn.execute(
+            "UPDATE alphas SET latest_alpha_id = alpha_id "
+            "WHERE latest_alpha_id IS NULL AND alpha_id IS NOT NULL"
+        )
 
     def _upsert_platform_alpha_conn(
         self,
@@ -344,6 +338,7 @@ class AlphaRegistry:
         source: Optional[str] = None,
         created_at: Optional[str] = None,
         completed_at: Optional[str] = None,
+        last_seen_at: Optional[str] = None,
     ) -> None:
         if not alpha_id:
             return
@@ -384,7 +379,7 @@ class AlphaRegistry:
                 source,
                 created_at,
                 completed_at,
-                now,
+                last_seen_at or now,
             ),
         )
 

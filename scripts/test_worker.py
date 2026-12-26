@@ -43,8 +43,7 @@ class Polling(unittest.TestCase):
                 tg, "TelegramBotRunner", side_effect=[first, second]), patch.object(
                 service._telegram_stop, "wait", side_effect=[False, True]):
             service._monitor_telegram()
-        with patch.object(worker, "_load_worker_state", return_value=service._state):
-            health = worker.worker_status()["telegram"]
+        health = service._state["telegram"]
         self.assertEqual(health["last_error"], "RuntimeError")
         self.assertEqual(health["restarts"], 1)
         self.assertEqual(health["consecutive_errors"], 1)

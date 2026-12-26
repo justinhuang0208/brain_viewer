@@ -665,7 +665,7 @@ def send_login_issue_notification(reason: str,
         ]
         if detail:
             lines.append(detail)
-        lines.append("請在 GUI 按 Check Login，或在 Telegram 使用 /refresh 重新建立 session。")
+        lines.append("請在 Telegram 使用 /refresh，或執行 python brain_cli.py auth login 重新登入。")
         send_telegram_message("\n".join(lines))
         state[cooldown_key] = now
         _write_json_file(NOTIFICATION_STATE_FILE, state)

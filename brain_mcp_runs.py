@@ -75,19 +75,16 @@ def directory_for(operation_id):
 def execute(directory, args):
     command = " ".join(args[:2])
     daemon = command in ("worker run", "telegram run")
-    # One MCP polling service across all client processes; the worker also polls Telegram.
     lock = None
     try:
         state(directory, status="running", command=command, supervisor_pid=os.getpid())
-        if daemon or command == "simulate run":
-            resource = "poller" if daemon else args[2].removeprefix("--job-id=")
+        if command == "simulate run":
+            resource = args[2].removeprefix("--job-id=")
             lock = sqlite3.connect(RUNS / f"{resource}.lock", timeout=0)
             try:
                 lock.execute("BEGIN EXCLUSIVE")
             except sqlite3.OperationalError:
-                if not daemon:
-                    raise ValueError("This job is already being run. Use simulations_inspect.") from None
-                raise ValueError("Another MCP Telegram poller or worker is active. Check worker_status.") from None
+                raise ValueError("This job is already being run. Use simulations_inspect.") from None
         if daemon:
             from brain_worker import worker_status
             if worker_status()["running"]:

@@ -52,6 +52,68 @@ class Cache(unittest.TestCase):
             r.record_platform_correlation("A", "prod", "complete", None)
         self.session.get.assert_not_called()
 
+    def test_failed_first_incremental_refresh_keeps_csv_until_success(self):
+        path = str(self.root)
+        (self.root / "local_fields_formatted.csv").write_text("Field,Description\nx,X\n")
+        listing, fields = Mock(), Mock()
+        listing.json.return_value = dict(count=1, results=[dict(id="remote")])
+        fields.json.return_value = dict(count=1, results=[dict(id="price")])
+        responses = [RuntimeError("offline"), (self.session, listing), (self.session, fields)]
+        with patch.object(svc, "get_session_for_request", return_value=(self.session, None, None)), \
+             patch.object(svc, "_dataset_api_request", side_effect=responses):
+            failed = svc.datasets_refresh(path, universes=["A"], incremental=True)
+            self.assertEqual(failed["status"], "error")
+            self.assertIn("offline", failed["message"])
+            self.assertEqual([r["dataset_id"] for r in svc.datasets_list(path)], ["local"])
+            self.assertEqual(svc.datasets_scopes(path)[0]["cache_backend"], "legacy_csv")
+            self.assertFalse((self.root / svc.DATASETS_DB_NAME).exists())
+
+            refreshed = svc.datasets_refresh(path, universes=["A"], incremental=True)
+            self.assertEqual(refreshed["status"], "ok")
+            self.assertEqual(svc.datasets_scopes(path)[0]["cache_backend"], "sqlite")
+            self.assertEqual(svc.datasets_show("remote", path)["Field"].tolist(), ["price"])
+
+    def test_failed_first_dataset_insert_preserves_csv_readers(self):
+        path = str(self.root)
+        (self.root / "local_fields_formatted.csv").write_text("Field,Description\nx,X\n")
+        listing, fields = Mock(), Mock()
+        listing.json.return_value = dict(count=1, results=[dict(id="remote")])
+        fields.json.return_value = dict(count=2, results=[dict(id="price"), dict(id=None)])
+        with patch.object(svc, "get_session_for_request", return_value=(self.session, None, None)), \
+             patch.object(svc, "_dataset_api_request", side_effect=[(self.session, listing), (self.session, fields)]):
+            failed = svc.datasets_refresh(path, universes=["A"], incremental=True)
+        self.assertEqual(failed["status"], "error")
+        self.assertIn("NOT NULL", failed["message"])
+        self.assertEqual([s["cache_backend"] for s in svc.datasets_scopes(path)], ["legacy_csv"])
+        self.assertEqual([r["dataset_id"] for r in svc.datasets_list(path)], ["local"])
+        self.assertEqual(svc.datasets_show("local", path)["Field"].tolist(), ["x"])
+        self.assertEqual([r["field"] for r in svc.datasets_search("x", path)], ["x"])
+
+    def test_empty_database_uses_csv_but_unmarked_existing_fields_win(self):
+        path = str(self.root)
+        (self.root / "local_fields_formatted.csv").write_text("Field,Description\nx,X\n")
+        (self.root / svc.DATASETS_DB_NAME).touch()
+        self.assertEqual([r["dataset_id"] for r in svc.datasets_list(path)], ["local"])
+        with svc._datasets_db(path) as conn:
+            conn.execute("""INSERT INTO dataset_fields
+                (dataset_id, field_id, region, delay, universe, updated_at)
+                VALUES ('old', 'price', 'USA', 1, 'A', '2025-01-01')""")
+            conn.commit()
+        self.assertEqual([r["dataset_id"] for r in svc.datasets_list(path)], ["old"])
+
+    def test_successful_empty_incremental_refresh_supersedes_csv(self):
+        path = str(self.root)
+        (self.root / "local_fields_formatted.csv").write_text("Field,Description\nx,X\n")
+        listing = Mock()
+        listing.json.return_value = dict(count=0, results=[])
+        with patch.object(svc, "get_session_for_request", return_value=(self.session, None, None)), \
+             patch.object(svc, "_dataset_api_request", return_value=(self.session, listing)):
+            result = svc.datasets_refresh(path, universes=["A"], incremental=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(svc.datasets_scopes(path)[0]["cache_backend"], "sqlite")
+        self.assertEqual(svc.datasets_list(path), [])
+        self.assertIsNone(svc.datasets_show("local", path))
+
     def test_dataset_scopes_and_incremental(self):
         path = str(self.root)
         (self.root / "foo_fields_formatted.csv").write_text("Field,Description\nx,X\n")
